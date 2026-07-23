@@ -55,7 +55,11 @@ session. Steady-state requests do not send coroutine frames or raw pointers
 through that socket. `Async/ipc_transport.cpp` carries fixed wire descriptors,
 paths and request metadata, plus request/result payloads, through per-lane
 shared-memory submission and completion rings. Large I/O is chunked to the
-configured data-slot size.
+configured data-slot size. Each ring direction has a cache-line-isolated waiter
+flag: a consumer arms it only immediately before sleeping and double-checks the
+ring, while a producer writes the eventfd only for an armed waiter. Active
+busy-poll lanes therefore issue no per-request doorbell syscall without losing
+the wakeup path used by a parked consumer.
 
 The client Runtime polls the ordinary asynchronous completion lanes. A direct
 blocking positioned-I/O caller instead drives its leased SQ/CQ lane from the

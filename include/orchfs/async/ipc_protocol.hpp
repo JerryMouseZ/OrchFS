@@ -9,7 +9,7 @@
 namespace orchfs::async {
 
 inline constexpr std::uint32_t kIpcMagic = 0x4f524348U;  // "ORCH"
-inline constexpr std::uint32_t kIpcProtocolVersion = 1;
+inline constexpr std::uint32_t kIpcProtocolVersion = 2;
 inline constexpr std::uint32_t kIpcCacheLineSize = 64;
 // Linux limits one SCM_RIGHTS control message to 253 file descriptors. One
 // memfd plus two eventfds per lane leaves room for at most 126 lanes; keep a
@@ -143,7 +143,12 @@ struct alignas(kIpcCacheLineSize) SharedRingHeader {
     std::uint32_t protocol_version{0};
     std::uint32_t capacity{0};
     std::uint32_t slot_size{0};
-    std::byte padding[kIpcCacheLineSize - 4U * sizeof(std::uint32_t)];
+    // The producer reads this word after publishing. Keeping it in the ring's
+    // otherwise-read-only metadata line gives submissions and completions
+    // independent waiter cache lines without enlarging every lane.
+    std::atomic<std::uint32_t> waiter;
+    std::byte padding[kIpcCacheLineSize - 4U * sizeof(std::uint32_t) -
+                      sizeof(std::atomic<std::uint32_t>)];
     SharedRingCursor producer;
     SharedRingCursor consumer;
 };

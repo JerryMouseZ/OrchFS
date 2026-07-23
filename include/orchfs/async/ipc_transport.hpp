@@ -89,6 +89,7 @@ class CompletionReservation final {
                           std::uint32_t payload_capacity,
                           std::uint64_t position,
                           std::uint32_t ring_capacity, int event_fd,
+                          std::atomic<std::uint32_t>* waiter,
                           std::uint64_t client_id,
                           std::uint64_t session_generation) noexcept;
 
@@ -98,6 +99,7 @@ class CompletionReservation final {
     std::uint64_t position_{};
     std::uint32_t ring_capacity_{};
     int event_fd_{-1};
+    std::atomic<std::uint32_t>* waiter_{};
     std::uint64_t client_id_{};
     std::uint64_t session_generation_{};
 
@@ -153,6 +155,14 @@ class ClientTransport {
 
     [[nodiscard]] std::error_code drain_completion_notifications(
         std::uint32_t lane, std::uint64_t& notification_count) noexcept;
+
+    // Publish intent to block and then recheck the completion ring. The caller
+    // may park on completion_event_fd only when should_wait is true, and must
+    // disarm the wait after poll returns or is cancelled. One consumer may arm
+    // a given SPSC lane at a time.
+    [[nodiscard]] std::error_code prepare_completion_wait(
+        std::uint32_t lane, bool& should_wait) noexcept;
+    void disarm_completion_wait(std::uint32_t lane) noexcept;
 
     [[nodiscard]] int completion_event_fd(std::uint32_t lane) const noexcept;
     [[nodiscard]] int control_fd() const noexcept;
@@ -224,6 +234,12 @@ class ServerTransport {
 
     [[nodiscard]] std::error_code drain_submission_notifications(
         std::uint32_t lane, std::uint64_t& notification_count) noexcept;
+
+    // Server-side counterpart of prepare_completion_wait(). A true result is
+    // the only state in which it is safe to park on submission_event_fd.
+    [[nodiscard]] std::error_code prepare_submission_wait(
+        std::uint32_t lane, bool& should_wait) noexcept;
+    void disarm_submission_wait(std::uint32_t lane) noexcept;
 
     [[nodiscard]] int submission_event_fd(std::uint32_t lane) const noexcept;
     [[nodiscard]] int control_fd() const noexcept;

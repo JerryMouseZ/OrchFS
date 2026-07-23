@@ -1095,11 +1095,20 @@ RawReply raw_receive_eventually(orchfs::async::ClientTransport& transport,
     }
     require(std::chrono::steady_clock::now() < deadline,
             "raw RPC completion timeout");
+    bool should_wait = false;
+    error = transport.prepare_completion_wait(lane, should_wait);
+    if (error) {
+      throw std::system_error(error);
+    }
+    if (!should_wait) {
+      continue;
+    }
     pollfd completion_fd{transport.completion_event_fd(lane), POLLIN, 0};
     int poll_result;
     do {
       poll_result = ::poll(&completion_fd, 1, 100);
     } while (poll_result < 0 && errno == EINTR);
+    transport.disarm_completion_wait(lane);
     require(poll_result >= 0, "raw RPC completion poll failed");
     if (poll_result == 1 && (completion_fd.revents & POLLIN) != 0) {
       std::uint64_t notifications = 0;
@@ -1138,6 +1147,7 @@ void wait_for_completion_notifications(
     }
     observed += notifications;
   }
+  transport.disarm_completion_wait(lane);
 }
 
 RawReply raw_rpc(orchfs::async::ClientTransport& transport,
@@ -1231,6 +1241,12 @@ void submit_stat_burst(orchfs::async::ClientTransport& transport,
   orchfs::async::RpcRequest request;
   request.handle = handle;
   const auto payload = make_raw_request(request);
+  bool should_wait = false;
+  auto error = transport.prepare_completion_wait(0, should_wait);
+  if (error) {
+    throw std::system_error(error);
+  }
+  require(should_wait, "completion ring was not empty before stat burst");
   for (int index = 0; index < 3; ++index) {
     raw_submit_retry(transport, 0, orchfs::async::Opcode::stat_handle,
                      payload);

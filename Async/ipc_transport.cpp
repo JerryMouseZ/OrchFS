@@ -435,6 +435,8 @@ struct LaneView {
     RingView completions;
     std::byte* submission_data{nullptr};
     std::byte* completion_data{nullptr};
+    std::atomic<std::uint32_t>* submission_waiter{nullptr};
+    std::atomic<std::uint32_t>* completion_waiter{nullptr};
 };
 
 void initialize_ring(void* memory, std::uint32_t capacity) noexcept {
@@ -443,6 +445,7 @@ void initialize_ring(void* memory, std::uint32_t capacity) noexcept {
     header->protocol_version = kIpcProtocolVersion;
     header->capacity = capacity;
     header->slot_size = sizeof(SharedRingSlot);
+    header->waiter.store(0, std::memory_order_relaxed);
     header->producer.value.store(0, std::memory_order_relaxed);
     header->consumer.value.store(0, std::memory_order_relaxed);
 
@@ -586,7 +589,8 @@ void initialize_ring(void* memory, std::uint32_t capacity) noexcept {
         }
         lanes.push_back({RingView(submission), RingView(completion),
                          lane_base + lane->submission_data_offset,
-                         lane_base + lane->completion_data_offset});
+                         lane_base + lane->completion_data_offset,
+                         &submission->waiter, &completion->waiter});
     }
     return {};
 }
@@ -690,6 +694,29 @@ void initialize_ring(void* memory, std::uint32_t capacity) noexcept {
         }
         return errno_error();
     }
+}
+
+// fetch_or(0) deliberately remains an RMW even though it does not change the
+// value. Together with the consumer's exchange(1), this gives the arm/publish
+// race one total modification order: if publication wins, the consumer's
+// acquire observes it before the ring double-check; if arming wins, this RMW
+// observes the waiter and rings the eventfd.
+[[nodiscard]] std::error_code signal_waiter(
+    std::atomic<std::uint32_t>& waiter, int fd) noexcept {
+    if (waiter.fetch_or(0, std::memory_order_acq_rel) == 0) {
+        return {};
+    }
+    return signal_event(fd);
+}
+
+[[nodiscard]] bool prepare_wait(std::atomic<std::uint32_t>& waiter,
+                                const RingView& ring) noexcept {
+    waiter.exchange(1, std::memory_order_acq_rel);
+    if (!ring.ready()) {
+        return true;
+    }
+    waiter.store(0, std::memory_order_release);
+    return false;
 }
 
 [[nodiscard]] std::error_code drain_event(int fd, std::uint64_t& count) noexcept {
@@ -855,11 +882,13 @@ void ReceivedIpcSlot::reset() noexcept {
 CompletionReservation::CompletionReservation(
     SharedRingSlot* slot, std::byte* payload,
     std::uint32_t payload_capacity, std::uint64_t position,
-    std::uint32_t ring_capacity, int event_fd, std::uint64_t client_id,
+    std::uint32_t ring_capacity, int event_fd,
+    std::atomic<std::uint32_t>* waiter, std::uint64_t client_id,
     std::uint64_t session_generation) noexcept
     : slot_(slot), payload_(payload), payload_capacity_(payload_capacity),
       position_(position), ring_capacity_(ring_capacity), event_fd_(event_fd),
-      client_id_(client_id), session_generation_(session_generation) {}
+      waiter_(waiter), client_id_(client_id),
+      session_generation_(session_generation) {}
 
 CompletionReservation::~CompletionReservation() { abandon(); }
 
@@ -868,7 +897,7 @@ CompletionReservation::CompletionReservation(
     : slot_(std::exchange(other.slot_, nullptr)), payload_(other.payload_),
       payload_capacity_(other.payload_capacity_), position_(other.position_),
       ring_capacity_(other.ring_capacity_), event_fd_(other.event_fd_),
-      client_id_(other.client_id_),
+      waiter_(other.waiter_), client_id_(other.client_id_),
       session_generation_(other.session_generation_) {
     other.payload_ = nullptr;
 }
@@ -883,6 +912,7 @@ CompletionReservation& CompletionReservation::operator=(
         position_ = other.position_;
         ring_capacity_ = other.ring_capacity_;
         event_fd_ = other.event_fd_;
+        waiter_ = other.waiter_;
         client_id_ = other.client_id_;
         session_generation_ = other.session_generation_;
         other.payload_ = nullptr;
@@ -928,7 +958,7 @@ std::error_code CompletionReservation::publish(
     slot->descriptor = descriptor;
     slot->generation.store(position_ + 1U, std::memory_order_release);
     payload_ = nullptr;
-    return signal_event(event_fd_);
+    return signal_waiter(*waiter_, event_fd_);
 }
 
 std::error_code CompletionReservation::publish_copy(
@@ -1344,7 +1374,8 @@ std::error_code ClientTransport::try_submit_scattered(
     if (assigned_request_id != nullptr) {
         *assigned_request_id = descriptor.request_id;
     }
-    return signal_event(impl_->resources.submission_events[lane].get());
+    return signal_waiter(*view.submission_waiter,
+                         impl_->resources.submission_events[lane].get());
 }
 
 std::error_code ClientTransport::try_receive_completion(
@@ -1394,6 +1425,26 @@ std::error_code ClientTransport::drain_completion_notifications(
     }
     return drain_event(impl_->resources.completion_events[lane].get(),
                        notification_count);
+}
+
+std::error_code ClientTransport::prepare_completion_wait(
+    std::uint32_t lane, bool& should_wait) noexcept {
+    should_wait = false;
+    if (!impl_ || !impl_->owned_by_current_process() ||
+        lane >= impl_->resources.config.lane_count) {
+        return std::make_error_code(std::errc::invalid_argument);
+    }
+    LaneView& view = impl_->resources.lanes[lane];
+    should_wait = prepare_wait(*view.completion_waiter, view.completions);
+    return {};
+}
+
+void ClientTransport::disarm_completion_wait(std::uint32_t lane) noexcept {
+    if (impl_ && impl_->owned_by_current_process() &&
+        lane < impl_->resources.config.lane_count) {
+        impl_->resources.lanes[lane].completion_waiter->store(
+            0, std::memory_order_release);
+    }
 }
 
 int ClientTransport::completion_event_fd(std::uint32_t lane) const noexcept {
@@ -1515,6 +1566,7 @@ std::error_code ServerTransport::try_reserve_completion(
         impl_->resources.config.data_slot_size, reserved.position,
         impl_->resources.config.ring_capacity,
         impl_->resources.completion_events[lane].get(),
+        view.completion_waiter,
         impl_->resources.header->client_id,
         impl_->resources.header->session_generation);
     return {};
@@ -1545,7 +1597,8 @@ std::error_code ServerTransport::try_complete(
     if (error) {
         return error;
     }
-    return signal_event(impl_->resources.completion_events[lane].get());
+    return signal_waiter(*view.completion_waiter,
+                         impl_->resources.completion_events[lane].get());
 }
 
 std::error_code ServerTransport::drain_submission_notifications(
@@ -1557,6 +1610,26 @@ std::error_code ServerTransport::drain_submission_notifications(
     }
     return drain_event(impl_->resources.submission_events[lane].get(),
                        notification_count);
+}
+
+std::error_code ServerTransport::prepare_submission_wait(
+    std::uint32_t lane, bool& should_wait) noexcept {
+    should_wait = false;
+    if (!impl_ || !impl_->owned_by_current_process() ||
+        lane >= impl_->resources.config.lane_count) {
+        return std::make_error_code(std::errc::invalid_argument);
+    }
+    LaneView& view = impl_->resources.lanes[lane];
+    should_wait = prepare_wait(*view.submission_waiter, view.submissions);
+    return {};
+}
+
+void ServerTransport::disarm_submission_wait(std::uint32_t lane) noexcept {
+    if (impl_ && impl_->owned_by_current_process() &&
+        lane < impl_->resources.config.lane_count) {
+        impl_->resources.lanes[lane].submission_waiter->store(
+            0, std::memory_order_release);
+    }
 }
 
 int ServerTransport::submission_event_fd(std::uint32_t lane) const noexcept {

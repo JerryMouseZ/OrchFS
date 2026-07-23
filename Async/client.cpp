@@ -574,9 +574,6 @@ class Session final : public std::enable_shared_from_this<Session> {
               incoming.result_length, 1,
               repro_trace::error_from_status(incoming.status));
         }
-        std::uint64_t notifications = 0;
-        (void)transport_.drain_completion_notifications(
-            lane.lane, notifications);
         return Result<ReceivedIpcSlot>::success(std::move(completion));
       }
       if (error != make_error_code(TransportErrc::would_block)) {

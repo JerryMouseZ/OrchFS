@@ -48,6 +48,36 @@ void wait_readable(int fd) {
     assert((descriptor.revents & POLLIN) != 0);
 }
 
+void wait_for_submission(ServerTransport& transport, std::uint32_t lane) {
+    bool should_wait = false;
+    auto error = transport.prepare_submission_wait(lane, should_wait);
+    assert(!error);
+    if (!should_wait) {
+        return;
+    }
+    wait_readable(transport.submission_event_fd(lane));
+    transport.disarm_submission_wait(lane);
+    std::uint64_t notifications = 0;
+    error = transport.drain_submission_notifications(lane, notifications);
+    assert(!error);
+    assert(notifications != 0);
+}
+
+void wait_for_completion(ClientTransport& transport, std::uint32_t lane) {
+    bool should_wait = false;
+    auto error = transport.prepare_completion_wait(lane, should_wait);
+    assert(!error);
+    if (!should_wait) {
+        return;
+    }
+    wait_readable(transport.completion_event_fd(lane));
+    transport.disarm_completion_wait(lane);
+    std::uint64_t notifications = 0;
+    error = transport.drain_completion_notifications(lane, notifications);
+    assert(!error);
+    assert(notifications != 0);
+}
+
 void assert_payload(std::span<const std::byte> actual,
                     std::string_view expected) {
     assert(actual.size() == expected.size());
@@ -94,6 +124,7 @@ int main() {
 
     std::atomic<bool> allow_server_consume{false};
     std::atomic<bool> first_two_consumed{false};
+    std::atomic<bool> third_submission_wait_armed{false};
     std::atomic<bool> third_completion_blocked{false};
     std::atomic<bool> allow_third_completion{false};
     std::atomic<bool> ready_for_second_client{false};
@@ -115,11 +146,17 @@ int main() {
             while (!allow_server_consume.load(std::memory_order_acquire)) {
                 std::this_thread::yield();
             }
-            wait_readable(session.submission_event_fd(0));
             std::uint64_t notifications = 0;
             server_error = session.drain_submission_notifications(0, notifications);
             assert(!server_error);
-            assert(notifications == 2);
+            // No consumer had armed a wait, so both busy-poll submissions must
+            // have avoided eventfd writes. Arming after publication must find
+            // the ring ready instead of parking and losing the wakeup.
+            assert(notifications == 0);
+            bool should_wait = true;
+            server_error = session.prepare_submission_wait(0, should_wait);
+            assert(!server_error);
+            assert(!should_wait);
 
             std::array<IpcDescriptor, 3> requests{};
             std::array<std::byte, 2> undersized{};
@@ -153,7 +190,12 @@ int main() {
             assert(!server_error);
             first_two_consumed.store(true, std::memory_order_release);
 
+            server_error = session.prepare_submission_wait(0, should_wait);
+            assert(!server_error);
+            assert(should_wait);
+            third_submission_wait_armed.store(true, std::memory_order_release);
             wait_readable(session.submission_event_fd(0));
+            session.disarm_submission_wait(0);
             server_error = session.drain_submission_notifications(0, notifications);
             assert(!server_error);
             assert(notifications == 1);
@@ -186,11 +228,7 @@ int main() {
             assert(second_session);
             assert(second_session.client_id() != first_client_id);
             assert(second_session.session_generation() != first_generation);
-            wait_readable(second_session.submission_event_fd(1));
-            server_error =
-                second_session.drain_submission_notifications(1, notifications);
-            assert(!server_error);
-            assert(notifications == 1);
+            wait_for_submission(second_session, 1);
             IpcDescriptor ping{};
             server_error = second_session.try_receive_submission(1, ping, payload,
                                                                  payload_size);
@@ -233,17 +271,21 @@ int main() {
 
         allow_server_consume.store(true, std::memory_order_release);
         assert(wait_until(first_two_consumed));
+        assert(wait_until(third_submission_wait_armed));
         descriptor.offset += 32U * 1024U;
         descriptor.length = 5;
         error = client.try_submit(0, descriptor, bytes("three"));
         assert(!error);
         assert(wait_until(third_completion_blocked));
 
-        wait_readable(client.completion_event_fd(0));
         std::uint64_t notifications = 0;
         error = client.drain_completion_notifications(0, notifications);
         assert(!error);
-        assert(notifications == 2);
+        assert(notifications == 0);
+        bool should_wait = true;
+        error = client.prepare_completion_wait(0, should_wait);
+        assert(!error);
+        assert(!should_wait);
         std::array<std::byte, 64> response_payload{};
         std::size_t response_size = 0;
         for (std::string_view expected : {"ONE", "TWO"}) {
@@ -258,8 +300,12 @@ int main() {
                            expected);
         }
 
+        error = client.prepare_completion_wait(0, should_wait);
+        assert(!error);
+        assert(should_wait);
         allow_third_completion.store(true, std::memory_order_release);
         wait_readable(client.completion_event_fd(0));
+        client.disarm_completion_wait(0);
         error = client.drain_completion_notifications(0, notifications);
         assert(!error);
         assert(notifications == 1);
@@ -281,11 +327,7 @@ int main() {
         ping.resume_worker = 1;
         error = client.try_submit(1, ping);
         assert(!error);
-        wait_readable(client.completion_event_fd(1));
-        std::uint64_t notifications = 0;
-        error = client.drain_completion_notifications(1, notifications);
-        assert(!error);
-        assert(notifications == 1);
+        wait_for_completion(client, 1);
         IpcDescriptor response{};
         std::size_t payload_size = 0;
         error = client.try_receive_completion(1, response, {}, payload_size);
@@ -326,13 +368,7 @@ int main() {
         if (child_error) {
             ::_exit(11);
         }
-        wait_readable(child_client.completion_event_fd(0));
-        std::uint64_t notifications = 0;
-        child_error =
-            child_client.drain_completion_notifications(0, notifications);
-        if (child_error || notifications != 1) {
-            ::_exit(12);
-        }
+        wait_for_completion(child_client, 0);
         std::array<std::byte, 64> payload{};
         std::size_t payload_size = 0;
         IpcDescriptor response{};
@@ -349,11 +385,7 @@ int main() {
     assert(!error);
     assert(child_session);
     assert(child_session.client_pid() == static_cast<std::uint32_t>(child));
-    wait_readable(child_session.submission_event_fd(0));
-    std::uint64_t notifications = 0;
-    error = child_session.drain_submission_notifications(0, notifications);
-    assert(!error);
-    assert(notifications == 1);
+    wait_for_submission(child_session, 0);
     std::array<std::byte, 64> child_payload{};
     std::size_t child_payload_size = 0;
     IpcDescriptor child_request{};
