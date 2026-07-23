@@ -64,7 +64,7 @@ class KfsCoroutineCore final : public AsyncFilesystem {
       InodeNumber inode) override;
   [[nodiscard]] Task<Result<DirectoryReadResult>> read_directory(
       InodeNumber inode, std::uint64_t cursor,
-      std::span<DirEntry> entries) override;
+      std::span<DirectoryRecord> entries) override;
   [[nodiscard]] Task<Result<void>> close_directory(
       OpenedNode node) override;
 

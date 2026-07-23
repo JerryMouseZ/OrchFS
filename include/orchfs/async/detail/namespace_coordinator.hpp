@@ -15,6 +15,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <vector>
 
 namespace orchfs::async::detail {
 
@@ -28,6 +29,21 @@ class NamespaceCoordinator final {
     InodeNumber inode{-1};
     std::uint64_t offset{};
     std::uint8_t type{};
+  };
+
+  struct SnapshotDentry {
+    Dentry dentry;
+    std::uint16_t name_length{};
+    std::array<char, kDirectoryRecordNameCapacity> name{};
+
+    [[nodiscard]] std::string_view name_view() const noexcept {
+      return std::string_view(name.data(), name_length);
+    }
+  };
+
+  struct DirectorySnapshot {
+    std::uint64_t byte_size{};
+    std::vector<SnapshotDentry> entries;
   };
 
   enum class ReleaseDisposition : std::uint8_t {
@@ -84,11 +100,21 @@ class NamespaceCoordinator final {
   [[nodiscard]] std::optional<Dentry> find_dentry(
       InodeNumber parent, std::string_view name);
   bool cache_dentry(InodeNumber parent, std::string_view name,
-                    Dentry dentry) noexcept;
-  [[nodiscard]] bool directory_complete(InodeNumber directory) noexcept;
-  void erase_dentry(InodeNumber parent, std::string_view name) noexcept;
+                    Dentry dentry, std::uint64_t byte_size) noexcept;
+  [[nodiscard]] bool directory_complete(
+      InodeNumber directory, std::uint64_t byte_size) noexcept;
+  void erase_dentry(InodeNumber parent, std::string_view name,
+                    std::uint64_t byte_size) noexcept;
   void erase_directory(InodeNumber directory) noexcept;
-  void mark_directory_complete(InodeNumber directory) noexcept;
+  void invalidate_directory(InodeNumber directory) noexcept;
+  void mark_directory_complete(InodeNumber directory,
+                               std::uint64_t byte_size) noexcept;
+  [[nodiscard]] Result<std::shared_ptr<const DirectorySnapshot>>
+  directory_snapshot(InodeNumber directory,
+                     std::uint64_t byte_size) noexcept;
+  [[nodiscard]] Result<std::shared_ptr<const DirectorySnapshot>>
+  publish_directory(InodeNumber directory, std::uint64_t byte_size,
+                    std::vector<SnapshotDentry> entries) noexcept;
 
   void publish_snapshot(InodeNumber inode, FileStat snapshot) noexcept;
   [[nodiscard]] Result<FileStat> cached_snapshot(
@@ -132,7 +158,9 @@ class NamespaceCoordinator final {
 
   struct DirectoryIndex {
     DentryMap names;
+    std::uint64_t byte_size{};
     bool complete{};
+    std::shared_ptr<const DirectorySnapshot> snapshot;
   };
 
   struct RangeShard {

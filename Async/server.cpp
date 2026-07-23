@@ -1302,7 +1302,7 @@ class ServerSession final : public std::enable_shared_from_this<ServerSession> {
       fail(completion, error_number(cursor_result.error()));
     } else {
       auto cursor_permit = std::move(cursor_result).value();
-      std::vector<DirEntry> entries;
+      std::vector<DirectoryRecord> entries;
       try {
         entries.resize(static_cast<std::size_t>(parsed.request.length));
       } catch (const std::bad_alloc&) {
@@ -1322,8 +1322,15 @@ class ServerSession final : public std::enable_shared_from_this<ServerSession> {
             auto* output = reinterpret_cast<RpcDirEntry*>(
                 completion.payload.data());
             for (std::size_t index = 0; index < entries.size(); ++index) {
-              if (entries[index].name.size() > kRpcNameCapacity) {
+              if (entries[index].name_length == 0 ||
+                  entries[index].name_length > entries[index].name.size() ||
+                  entries[index].name_length > kRpcNameCapacity) {
                 fail(completion, ENAMETOOLONG);
+                break;
+              }
+              if (std::memchr(entries[index].name.data(), '\0',
+                              entries[index].name_length) != nullptr) {
+                fail(completion, EIO);
                 break;
               }
               RpcDirEntry wire{};
@@ -1332,9 +1339,9 @@ class ServerSession final : public std::enable_shared_from_this<ServerSession> {
               wire.record_length = sizeof(RpcDirEntry);
               wire.type = entries[index].type;
               wire.name_length = static_cast<std::uint8_t>(
-                  entries[index].name.size());
+                  entries[index].name_length);
               std::memcpy(wire.name.data(), entries[index].name.data(),
-                          entries[index].name.size());
+                          entries[index].name_length);
               output[index] = wire;
             }
           } catch (const std::bad_alloc&) {

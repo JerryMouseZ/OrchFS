@@ -3,10 +3,12 @@
 #include "orchfs/async/result.hpp"
 #include "orchfs/async/task.hpp"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <span>
 #include <string>
+#include <type_traits>
 
 namespace orchfs::async {
 
@@ -41,6 +43,24 @@ struct DirEntry {
   std::uint8_t type{};
   std::string name;
 };
+
+// Fixed-capacity record used only across the server/filesystem seam.  The
+// client-facing DirEntry intentionally keeps its std::string API, while a
+// warm directory enumeration can fill these records without allocating once
+// per entry.
+inline constexpr std::size_t kDirectoryRecordNameCapacity = 232;
+inline constexpr std::uint64_t kDirectoryStorageRecordSize = 256;
+
+struct DirectoryRecord {
+  std::uint64_t inode{};
+  std::int64_t offset{};
+  std::uint16_t name_length{};
+  std::uint8_t type{};
+  std::array<char, kDirectoryRecordNameCapacity> name{};
+};
+
+static_assert(std::is_trivially_copyable_v<DirectoryRecord>);
+static_assert(sizeof(DirectoryRecord) == kDirectoryStorageRecordSize);
 
 struct WriteResult {
   std::size_t bytes{};
@@ -106,7 +126,7 @@ class AsyncFilesystem {
       InodeNumber inode) = 0;
   [[nodiscard]] virtual Task<Result<DirectoryReadResult>> read_directory(
       InodeNumber inode, std::uint64_t cursor,
-      std::span<DirEntry> entries) = 0;
+      std::span<DirectoryRecord> entries) = 0;
   [[nodiscard]] virtual Task<Result<void>> close_directory(
       OpenedNode node) = 0;
 

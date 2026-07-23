@@ -57,6 +57,7 @@ constexpr int kSsdBlockExtent = 6;
 
 static_assert(ORCHFS_CORE_PAGE_COUNT == kBlockSize / kPageSize);
 static_assert(sizeof(orchfs_core_dirent) == ORCHFS_CORE_DIRENT_SIZE);
+static_assert(ORCHFS_CORE_DIRENT_SIZE == kDirectoryStorageRecordSize);
 
 using detail::errno_failure;
 
@@ -879,6 +880,9 @@ class KfsCoroutineCore::Impl {
     if (path.empty()) {
       return errno_failure<std::vector<std::string>>(ENOENT);
     }
+    if (path.find('\0') != std::string_view::npos) {
+      return errno_failure<std::vector<std::string>>(EINVAL);
+    }
     std::vector<std::string> components;
     try {
       std::size_t cursor = 0;
@@ -904,9 +908,79 @@ class KfsCoroutineCore::Impl {
     return Result<std::vector<std::string>>::success(std::move(components));
   }
 
+  Task<Result<std::shared_ptr<const
+      detail::NamespaceCoordinator::DirectorySnapshot>>>
+  build_directory_snapshot(InodeNumber directory,
+                           std::uint64_t byte_size) {
+    static_assert(ORCHFS_CORE_DIRENT_NAME_MAX <=
+                  kDirectoryRecordNameCapacity);
+    repro_trace::Span scan_trace(ORCHFS_TRACE_DIRENT_SCAN);
+    constexpr std::size_t kWindowBytes =
+        kDirectoryWindowEntries * ORCHFS_CORE_DIRENT_SIZE;
+    std::array<std::byte, kWindowBytes> window{};
+    std::vector<detail::NamespaceCoordinator::SnapshotDentry> entries;
+    std::uint64_t scanned = 0;
+
+    for (std::uint64_t cursor = 0; cursor < byte_size;) {
+      const auto length = static_cast<std::size_t>(std::min<std::uint64_t>(
+          window.size(), byte_size - cursor));
+      auto read = co_await read_unlocked(
+          directory, cursor, std::span<std::byte>(window).first(length));
+      if (!read) {
+        scan_trace.finish(scanned, read.error());
+        co_return Result<std::shared_ptr<const
+            detail::NamespaceCoordinator::DirectorySnapshot>>::failure(
+                read.error());
+      }
+      if (read.value() != length) {
+        scan_trace.finish(scanned, EIO);
+        co_return errno_failure<std::shared_ptr<const
+            detail::NamespaceCoordinator::DirectorySnapshot>>(EIO);
+      }
+      for (std::size_t inside = 0; inside < length;
+           inside += ORCHFS_CORE_DIRENT_SIZE) {
+        ++scanned;
+        orchfs_core_dirent entry{};
+        std::memcpy(&entry, window.data() + inside, sizeof(entry));
+        if (entry.type == 0) {
+          continue;
+        }
+        if (entry.name_length == 0 ||
+            entry.name_length > ORCHFS_CORE_DIRENT_NAME_MAX ||
+            std::memchr(entry.name, '\0', entry.name_length) != nullptr) {
+          scan_trace.finish(scanned, EIO);
+          co_return errno_failure<std::shared_ptr<const
+              detail::NamespaceCoordinator::DirectorySnapshot>>(EIO);
+        }
+        detail::NamespaceCoordinator::SnapshotDentry cached{
+            .dentry = detail::NamespaceCoordinator::Dentry{
+                .inode = entry.inode,
+                .offset = cursor + inside,
+                .type = entry.type,
+            },
+            .name_length = entry.name_length,
+        };
+        std::memcpy(cached.name.data(), entry.name, entry.name_length);
+        try {
+          entries.push_back(cached);
+        } catch (const std::bad_alloc&) {
+          scan_trace.finish(scanned, ENOMEM);
+          co_return errno_failure<std::shared_ptr<const
+              detail::NamespaceCoordinator::DirectorySnapshot>>(ENOMEM);
+        }
+      }
+      cursor += length;
+    }
+
+    auto published = namespace_.publish_directory(
+        directory, byte_size, std::move(entries));
+    scan_trace.finish(scanned, published ? std::error_code{}
+                                        : published.error());
+    co_return published;
+  }
+
   Task<Result<NamespaceEntry>> find_child_locked(InodeNumber directory,
                                                   std::string_view name) {
-    repro_trace::Span scan_trace(ORCHFS_TRACE_DIRENT_SCAN);
     orchfs_core_inode parent{};
     int error = orchfs_core_snapshot(directory, &parent);
     if (error != 0) {
@@ -919,8 +993,9 @@ class KfsCoroutineCore::Impl {
         parent.size % ORCHFS_CORE_DIRENT_SIZE != 0) {
       co_return errno_failure<NamespaceEntry>(EIO);
     }
+    const auto byte_size = static_cast<std::uint64_t>(parent.size);
+    bool complete = namespace_.directory_complete(directory, byte_size);
 
-    bool cache_invalidated = false;
     if (const auto cached = namespace_.find_dentry(directory, name)) {
       orchfs_core_inode child{};
       error = orchfs_core_snapshot(cached->inode, &child);
@@ -938,71 +1013,41 @@ class KfsCoroutineCore::Impl {
             .entry = entry,
         });
       }
-      namespace_.erase_directory(directory);
-      cache_invalidated = true;
+      namespace_.invalidate_directory(directory);
+      complete = false;
       if (error != ENOENT) {
         co_return errno_failure<NamespaceEntry>(error);
       }
     }
-    if (!cache_invalidated && namespace_.directory_complete(directory)) {
+    if (complete) {
       co_return errno_failure<NamespaceEntry>(ENOENT);
     }
 
-    constexpr std::size_t kWindowBytes =
-        kDirectoryWindowEntries * ORCHFS_CORE_DIRENT_SIZE;
-    std::array<std::byte, kWindowBytes> window{};
-    std::optional<NamespaceEntry> located;
-    bool cache_complete = true;
-    for (std::uint64_t cursor = 0;
-         cursor < static_cast<std::uint64_t>(parent.size);) {
-      const auto length = static_cast<std::size_t>(std::min<std::uint64_t>(
-          window.size(), static_cast<std::uint64_t>(parent.size) - cursor));
-      ORCHFS_TRY(bytes_read, co_await read_unlocked(
-          directory, cursor, std::span<std::byte>(window).first(length)));
-      if (bytes_read != length) {
-        co_return errno_failure<NamespaceEntry>(EIO);
-      }
-      for (std::size_t inside = 0; inside < length;
-           inside += ORCHFS_CORE_DIRENT_SIZE) {
-        scan_trace.add_bytes(1);
-        orchfs_core_dirent entry{};
-        std::memcpy(&entry, window.data() + inside, sizeof(entry));
-        if (entry.type == 0 ||
-            entry.name_length > ORCHFS_CORE_DIRENT_NAME_MAX) {
-          continue;
-        }
-        const auto entry_name = std::string_view(
-            entry.name, entry.name_length);
-        cache_complete = namespace_.cache_dentry(
-            directory, entry_name,
-            detail::NamespaceCoordinator::Dentry{
-                .inode = entry.inode,
-                .offset = cursor + inside,
-                .type = entry.type,
-            }) && cache_complete;
-        if (!located && entry_name == name) {
-          orchfs_core_inode child{};
-          error = orchfs_core_snapshot(entry.inode, &child);
-          if (error != 0) {
-            co_return errno_failure<NamespaceEntry>(error);
-          }
-          located.emplace(NamespaceEntry{
-              .inode = child,
-              .parent = directory,
-              .offset = cursor + inside,
-              .entry = entry,
-          });
-        }
-      }
-      cursor += length;
+    ORCHFS_TRY(snapshot,
+               co_await build_directory_snapshot(directory, byte_size));
+    const auto located = std::find_if(
+        snapshot->entries.begin(), snapshot->entries.end(),
+        [name](const auto& entry) { return entry.name_view() == name; });
+    if (located == snapshot->entries.end()) {
+      co_return errno_failure<NamespaceEntry>(ENOENT);
     }
-    if (cache_complete) {
-      namespace_.mark_directory_complete(directory);
+    orchfs_core_inode child{};
+    error = orchfs_core_snapshot(located->dentry.inode, &child);
+    if (error != 0) {
+      co_return errno_failure<NamespaceEntry>(error);
     }
-    if (located) {
-      co_return Result<NamespaceEntry>::success(std::move(*located));
-    }
-    co_return errno_failure<NamespaceEntry>(ENOENT);
+    orchfs_core_dirent entry{};
+    entry.inode = located->dentry.inode;
+    entry.offset = static_cast<std::int64_t>(located->dentry.offset);
+    entry.name_length = located->name_length;
+    entry.type = located->dentry.type;
+    std::memcpy(entry.name, located->name.data(), located->name_length);
+    co_return Result<NamespaceEntry>::success(NamespaceEntry{
+        .inode = child,
+        .parent = directory,
+        .offset = located->dentry.offset,
+        .entry = entry,
+    });
   }
 
   Task<Result<NamespaceEntry>> find_child(InodeNumber directory,
@@ -1163,35 +1208,50 @@ class KfsCoroutineCore::Impl {
         parent, slot, entry, transaction.get()));
     ORCHFS_TRYV(co_await journal_.commit(transaction->release()));
     (void)orchfs_core_snapshot(inode.inode, &inode);
-    namespace_.cache_dentry(
-        parent, name,
-        detail::NamespaceCoordinator::Dentry{
-            .inode = inode.inode,
-            .offset = slot,
-            .type = static_cast<std::uint8_t>(type),
-        });
+    orchfs_core_inode parent_snapshot{};
+    const bool parent_valid =
+        orchfs_core_snapshot(parent, &parent_snapshot) == 0 &&
+        parent_snapshot.type == ORCHFS_CORE_DIRECTORY &&
+        parent_snapshot.size >= 0 &&
+        parent_snapshot.size % ORCHFS_CORE_DIRENT_SIZE == 0;
+    if (parent_valid) {
+      namespace_.cache_dentry(
+          parent, name,
+          detail::NamespaceCoordinator::Dentry{
+              .inode = inode.inode,
+              .offset = slot,
+              .type = static_cast<std::uint8_t>(type),
+          },
+          static_cast<std::uint64_t>(parent_snapshot.size));
+    } else {
+      namespace_.invalidate_directory(parent);
+    }
     if (type == ORCHFS_CORE_DIRECTORY) {
+      constexpr std::uint64_t kInitialDirectoryBytes =
+          2U * ORCHFS_CORE_DIRENT_SIZE;
       const bool dot_cached = namespace_.cache_dentry(
           inode.inode, ".",
           detail::NamespaceCoordinator::Dentry{
               .inode = inode.inode,
               .offset = 0,
               .type = ORCHFS_CORE_DIRECTORY,
-          });
+          },
+          kInitialDirectoryBytes);
       const bool dotdot_cached = namespace_.cache_dentry(
           inode.inode, "..",
           detail::NamespaceCoordinator::Dentry{
               .inode = parent,
               .offset = ORCHFS_CORE_DIRENT_SIZE,
               .type = ORCHFS_CORE_DIRECTORY,
-          });
+          },
+          kInitialDirectoryBytes);
       if (dot_cached && dotdot_cached) {
-        namespace_.mark_directory_complete(inode.inode);
+        namespace_.mark_directory_complete(
+            inode.inode, kInitialDirectoryBytes);
       }
     }
     publish(inode);
-    orchfs_core_inode parent_snapshot{};
-    if (orchfs_core_snapshot(parent, &parent_snapshot) == 0) {
+    if (parent_valid) {
       publish(parent_snapshot);
     }
     co_return Result<NamespaceEntry>::success(NamespaceEntry{
@@ -1498,14 +1558,21 @@ class KfsCoroutineCore::Impl {
       }
     }
     if (result) {
-      namespace_.erase_dentry(parent, name);
       if (!defer_delete) {
         namespace_.erase_inode_state_locked(child.inode.inode);
         erase_snapshot(child.inode.inode);
       }
       orchfs_core_inode parent_snapshot{};
-      if (orchfs_core_snapshot(child.parent, &parent_snapshot) == 0) {
+      if (orchfs_core_snapshot(child.parent, &parent_snapshot) == 0 &&
+          parent_snapshot.type == ORCHFS_CORE_DIRECTORY &&
+          parent_snapshot.size >= 0 &&
+          parent_snapshot.size % ORCHFS_CORE_DIRENT_SIZE == 0) {
+        namespace_.erase_dentry(
+            parent, name,
+            static_cast<std::uint64_t>(parent_snapshot.size));
         publish(parent_snapshot);
+      } else {
+        namespace_.invalidate_directory(parent);
       }
     }
     auto state_released = co_await state.release();
@@ -1685,31 +1752,62 @@ class KfsCoroutineCore::Impl {
       erase_snapshot(replaced_inode);
     }
 
-    namespace_.erase_dentry(old_parent.parent, old_parent.name);
-    namespace_.cache_dentry(
-        new_parent.parent, new_parent.name,
-        detail::NamespaceCoordinator::Dentry{
-            .inode = source.inode.inode,
-            .offset = destination_slot,
-            .type = source.entry.type,
-        });
-    if (dotdot) {
+    orchfs_core_inode old_parent_snapshot{};
+    const bool old_parent_valid =
+        orchfs_core_snapshot(old_parent.parent, &old_parent_snapshot) == 0 &&
+        old_parent_snapshot.type == ORCHFS_CORE_DIRECTORY &&
+        old_parent_snapshot.size >= 0 &&
+        old_parent_snapshot.size % ORCHFS_CORE_DIRENT_SIZE == 0;
+    orchfs_core_inode new_parent_snapshot = old_parent_snapshot;
+    const bool new_parent_valid = old_parent.parent == new_parent.parent
+        ? old_parent_valid
+        : orchfs_core_snapshot(new_parent.parent, &new_parent_snapshot) == 0 &&
+              new_parent_snapshot.type == ORCHFS_CORE_DIRECTORY &&
+              new_parent_snapshot.size >= 0 &&
+              new_parent_snapshot.size % ORCHFS_CORE_DIRENT_SIZE == 0;
+    if (old_parent_valid) {
+      namespace_.erase_dentry(
+          old_parent.parent, old_parent.name,
+          static_cast<std::uint64_t>(old_parent_snapshot.size));
+    } else {
+      namespace_.invalidate_directory(old_parent.parent);
+    }
+    if (new_parent_valid) {
       namespace_.cache_dentry(
-          source.inode.inode, "..",
+          new_parent.parent, new_parent.name,
           detail::NamespaceCoordinator::Dentry{
-              .inode = new_parent.parent,
-              .offset = dotdot->offset,
-              .type = ORCHFS_CORE_DIRECTORY,
-          });
+              .inode = source.inode.inode,
+              .offset = destination_slot,
+              .type = source.entry.type,
+          },
+          static_cast<std::uint64_t>(new_parent_snapshot.size));
+    } else {
+      namespace_.invalidate_directory(new_parent.parent);
+    }
+    if (dotdot) {
+      orchfs_core_inode moved_directory{};
+      if (orchfs_core_snapshot(source.inode.inode, &moved_directory) == 0 &&
+          moved_directory.type == ORCHFS_CORE_DIRECTORY &&
+          moved_directory.size >= 0 &&
+          moved_directory.size % ORCHFS_CORE_DIRENT_SIZE == 0) {
+        namespace_.cache_dentry(
+            source.inode.inode, "..",
+            detail::NamespaceCoordinator::Dentry{
+                .inode = new_parent.parent,
+                .offset = dotdot->offset,
+                .type = ORCHFS_CORE_DIRECTORY,
+            },
+            static_cast<std::uint64_t>(moved_directory.size));
+      } else {
+        namespace_.invalidate_directory(source.inode.inode);
+      }
     }
     publish(source.inode);
-    orchfs_core_inode parent_snapshot{};
-    if (orchfs_core_snapshot(source.parent, &parent_snapshot) == 0) {
-      publish(parent_snapshot);
+    if (old_parent_valid) {
+      publish(old_parent_snapshot);
     }
-    if (new_parent.parent != source.parent &&
-        orchfs_core_snapshot(new_parent.parent, &parent_snapshot) == 0) {
-      publish(parent_snapshot);
+    if (new_parent.parent != source.parent && new_parent_valid) {
+      publish(new_parent_snapshot);
     }
     co_return Result<void>::success();
   }
@@ -2898,7 +2996,8 @@ Task<Result<OpenedNode>> KfsCoroutineCore::open_directory(InodeNumber inode) {
 }
 
 Task<Result<DirectoryReadResult>> KfsCoroutineCore::read_directory(
-    InodeNumber inode, std::uint64_t cursor, std::span<DirEntry> entries) {
+    InodeNumber inode, std::uint64_t cursor,
+    std::span<DirectoryRecord> entries) {
   if (cursor % ORCHFS_CORE_DIRENT_SIZE != 0) {
     co_return errno_failure<DirectoryReadResult>(EINVAL);
   }
@@ -2915,64 +3014,63 @@ Task<Result<DirectoryReadResult>> KfsCoroutineCore::read_directory(
   if (result && snapshot.type != ORCHFS_CORE_DIRECTORY) {
     result = errno_failure<DirectoryReadResult>(ENOTDIR);
   }
-
-  std::size_t output_count = 0;
-  std::uint64_t next_cursor = cursor;
-  while (result && output_count < entries.size() &&
-         next_cursor < static_cast<std::uint64_t>(snapshot.size)) {
-    const std::uint64_t available =
-        static_cast<std::uint64_t>(snapshot.size) - next_cursor;
-    const std::size_t window = static_cast<std::size_t>(std::min<std::uint64_t>(
-        kDirectoryWindowEntries * ORCHFS_CORE_DIRENT_SIZE, available));
-    const std::size_t aligned_window =
-        window - window % ORCHFS_CORE_DIRENT_SIZE;
-    if (aligned_window == 0) {
-      result = errno_failure<DirectoryReadResult>(EIO);
-      break;
-    }
-    std::vector<std::byte> buffer;
-    try {
-      buffer.resize(aligned_window);
-    } catch (const std::bad_alloc&) {
-      result = errno_failure<DirectoryReadResult>(ENOMEM);
-      break;
-    }
-    auto read = co_await impl_->read_unlocked(inode, next_cursor, buffer);
-    if (!read) {
-      result = Result<DirectoryReadResult>::failure(read.error());
-      break;
-    }
-    if (read.value() != buffer.size()) {
-      result = errno_failure<DirectoryReadResult>(EIO);
-      break;
-    }
-    for (std::size_t offset = 0;
-         offset < buffer.size() && output_count < entries.size();
-         offset += ORCHFS_CORE_DIRENT_SIZE) {
-      orchfs_core_dirent entry{};
-      std::memcpy(&entry, buffer.data() + offset, sizeof(entry));
-      next_cursor += ORCHFS_CORE_DIRENT_SIZE;
-      if (entry.type == 0) {
-        continue;
-      }
-      if (entry.name_length > ORCHFS_CORE_DIRENT_NAME_MAX ||
-          std::memchr(entry.name, '\0', entry.name_length) != nullptr) {
-        result = errno_failure<DirectoryReadResult>(EIO);
-        break;
-      }
-      entries[output_count++] = DirEntry{
-          .inode = static_cast<std::uint64_t>(entry.inode),
-          .offset = static_cast<std::int64_t>(next_cursor),
-          .type = entry.type,
-          .name = std::string(entry.name, entry.name_length),
-      };
-    }
+  if (result && (snapshot.size < 0 ||
+                 snapshot.size % ORCHFS_CORE_DIRENT_SIZE != 0)) {
+    result = errno_failure<DirectoryReadResult>(EIO);
   }
-  if (result) {
-    result = Result<DirectoryReadResult>::success(DirectoryReadResult{
-        .count = output_count,
-        .next_cursor = next_cursor,
-    });
+
+  if (result && !entries.empty() &&
+      cursor < static_cast<std::uint64_t>(snapshot.size)) {
+    const auto byte_size = static_cast<std::uint64_t>(snapshot.size);
+    auto cached = impl_->namespace_.directory_snapshot(inode, byte_size);
+    if (!cached && cached.error().value() == ENOENT) {
+      cached = co_await impl_->build_directory_snapshot(inode, byte_size);
+    }
+    if (!cached) {
+      result = Result<DirectoryReadResult>::failure(cached.error());
+    } else {
+      const auto& snapshot_entries = cached.value()->entries;
+      auto iterator = std::lower_bound(
+          snapshot_entries.begin(), snapshot_entries.end(), cursor,
+          [](const detail::NamespaceCoordinator::SnapshotDentry& entry,
+             std::uint64_t offset) {
+            return entry.dentry.offset < offset;
+          });
+      std::size_t output_count = 0;
+      std::uint64_t next_cursor = cursor;
+      while (iterator != snapshot_entries.end() &&
+             output_count < entries.size()) {
+        if (iterator->dentry.offset % ORCHFS_CORE_DIRENT_SIZE != 0 ||
+            iterator->dentry.offset >
+                byte_size - ORCHFS_CORE_DIRENT_SIZE ||
+            iterator->name_length > iterator->name.size()) {
+          result = errno_failure<DirectoryReadResult>(EIO);
+          break;
+        }
+        const std::uint64_t after =
+            iterator->dentry.offset + ORCHFS_CORE_DIRENT_SIZE;
+        DirectoryRecord record{
+            .inode = static_cast<std::uint64_t>(iterator->dentry.inode),
+            .offset = static_cast<std::int64_t>(after),
+            .name_length = iterator->name_length,
+            .type = iterator->dentry.type,
+        };
+        std::memcpy(record.name.data(), iterator->name.data(),
+                    iterator->name_length);
+        entries[output_count++] = record;
+        next_cursor = after;
+        ++iterator;
+      }
+      if (result) {
+        if (iterator == snapshot_entries.end()) {
+          next_cursor = byte_size;
+        }
+        result = Result<DirectoryReadResult>::success(DirectoryReadResult{
+            .count = output_count,
+            .next_cursor = next_cursor,
+        });
+      }
+    }
   }
   auto released = co_await permit.release();
   if (!released && result) {

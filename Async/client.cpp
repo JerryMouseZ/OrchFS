@@ -1823,7 +1823,9 @@ Task<Result<std::size_t>> Directory::next_batch(
     std::memcpy(&wire,
                 reply.payload.data() + i * sizeof(RpcDirEntry),
                 sizeof(wire));
-    if (wire.name_length >= wire.name.size()) {
+    if (wire.record_length != sizeof(RpcDirEntry) ||
+        wire.name_length == 0 || wire.name_length > wire.name.size() ||
+        std::memchr(wire.name.data(), '\0', wire.name_length) != nullptr) {
       co_return Result<std::size_t>::failure(
           std::make_error_code(std::errc::protocol_error));
     }

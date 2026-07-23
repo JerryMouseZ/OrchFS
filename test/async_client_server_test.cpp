@@ -580,7 +580,7 @@ class HostAsyncFilesystem final : public orchfs::async::AsyncFilesystem {
   orchfs::async::Task<
       orchfs::async::Result<orchfs::async::DirectoryReadResult>>
   read_directory(orchfs::async::InodeNumber inode, std::uint64_t cursor,
-                 std::span<orchfs::async::DirEntry> entries) override {
+                 std::span<orchfs::async::DirectoryRecord> entries) override {
     record_inode_owner_call(inode);
     if (cursor < 512 || cursor % 256 != 0) {
       co_return failure<orchfs::async::DirectoryReadResult>(EINVAL);
@@ -612,12 +612,19 @@ class HostAsyncFilesystem final : public orchfs::async::AsyncFilesystem {
       if (count == entries.size()) {
         break;
       }
-      entries[count++] = orchfs::async::DirEntry{
+      orchfs::async::DirectoryRecord record{
           .inode = static_cast<std::uint64_t>(entry->d_ino),
           .offset = static_cast<std::int64_t>(512 + logical * 256),
+          .name_length = static_cast<std::uint16_t>(
+              std::strlen(entry->d_name)),
           .type = entry->d_type,
-          .name = entry->d_name,
       };
+      if (record.name_length > record.name.size()) {
+        (void)::closedir(directory);
+        co_return failure<orchfs::async::DirectoryReadResult>(ENAMETOOLONG);
+      }
+      std::memcpy(record.name.data(), entry->d_name, record.name_length);
+      entries[count++] = record;
     }
     (void)::closedir(directory);
     co_return orchfs::async::Result<
@@ -2244,6 +2251,29 @@ int run_client(const std::string& endpoint) {
     }
     require(saw_renamed && saw_directory, "directory batch missed entries");
     run(*runtime, directory.close());
+
+    const std::string seam_name(
+        orchfs::async::kDirectoryRecordNameCapacity, 'q');
+    const std::string seam_path = "/" + seam_name;
+    auto seam_file = run(
+        *runtime, client.open(seam_path, O_CREAT | O_RDWR, 0644));
+    run(*runtime, seam_file.close());
+    auto seam_directory = run(*runtime, client.open_directory("/"));
+    bool saw_full_capacity_name = false;
+    for (;;) {
+      const auto seam_count = run(
+          *runtime, seam_directory.next_batch(entries));
+      if (seam_count == 0) {
+        break;
+      }
+      for (std::size_t index = 0; index < seam_count; ++index) {
+        saw_full_capacity_name |= entries[index].name == seam_name;
+      }
+    }
+    require(saw_full_capacity_name,
+            "232-byte directory name failed the server/client seam");
+    run(*runtime, seam_directory.close());
+    run(*runtime, client.unlink(seam_path));
 
     run(*runtime, client.make_directory("/directory-anchor", 0755));
     auto directory_file = run(

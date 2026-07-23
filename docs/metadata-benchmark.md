@@ -12,7 +12,7 @@ existing CSV schema and adds five stages:
 | Stage | `duration_ns` | `bytes` | `child_io_count` |
 | --- | --- | --- | --- |
 | `namespace_wait` | Time spent acquiring the global namespace gate | Active namespace permits immediately after acquisition | Highest active count observed by this KFS process |
-| `dirent_scan` | One child-name lookup, including directory reads | Directory-entry slots examined | 1 |
+| `dirent_scan` | One cold, from-byte-zero directory snapshot build attempt | Directory-entry slots examined before success or failure | 1 |
 | `snapshot_map_copy` | Copy of one immutable inode snapshot map | Source-map items copied | 1 |
 | `range_map_copy` | Copy of one immutable inode range map | Source-map items copied | 1 |
 | `journal_queue_wait` | Time from a non-empty commit awaiter becoming ready until worker 0 dequeues it | 0 | 1 |
@@ -26,14 +26,20 @@ to `csv/metadata_trace.csv`:
 
 - `namespace_wait_ns`, `namespace_active_mean`, `namespace_active_max`, and
   `namespace_peak`;
-- `dirents_scanned` and `dirents_per_scan`;
+- `dirents_scanned` and `dirents_per_scan`, plus
+  `dirent_cache_misses`, `dirent_full_builds`, and
+  `dirent_build_errors`;
 - `snapshot_copy_items` and `range_copy_items`;
 - `journal_wait_ns` for the caller's complete commit wait and
   `journal_queue_wait_ns` for its worker-0 queue portion.
 
-Counts and total time are sampling-rate estimates. Means and maxima come from
-the recorded samples. Use `ORCHFS_REPRO_TRACE_SAMPLE_EVERY=1` when the exact
-short-run peak matters; always compare throughput with a trace-off build.
+`dirent_scan` deliberately emits no row for a warm enumeration hit. For a
+nonempty in-range readdir, a row therefore denotes a cache miss; zero error is
+the full atomic publish and a nonzero error is a late build failure that
+published nothing. Counts and total time are sampling-rate estimates. Means
+and maxima come from the recorded samples. Use
+`ORCHFS_REPRO_TRACE_SAMPLE_EVERY=1` when the exact short-run peak matters;
+always compare throughput with a trace-off build.
 
 ## Workloads
 
@@ -51,7 +57,8 @@ same-directory write contention.
 
 Fixture construction and all cleanup are outside the timed interval. Open and
 stat rotate over the configured entries, while listdir scans every entry in its
-thread-local directory, so `dirent_scan` observes different lookup positions.
+thread-local directory. A `dirent_scan` record now denotes a cold full snapshot
+build from byte zero; later warm enumerations emit no such record.
 The benchmark prints its `CLOCK_MONOTONIC_RAW` start/end timestamps; the trace
 summarizer uses that window to exclude fixture creation and cleanup on the same
 host. Before creating the measured fixture, it opens an adapter probe and

@@ -24,7 +24,8 @@ METADATA_FIELDS = [
     "figure", "case", "version", "repeat", "namespace_events",
     "namespace_wait_ns", "namespace_active_mean", "namespace_active_max",
     "namespace_peak", "dirent_scan_events", "dirents_scanned",
-    "dirents_per_scan", "snapshot_copy_events", "snapshot_copy_items",
+    "dirents_per_scan", "dirent_cache_misses", "dirent_full_builds",
+    "dirent_build_errors", "snapshot_copy_events", "snapshot_copy_items",
     "range_copy_events", "range_copy_items", "journal_wait_events",
     "journal_wait_ns", "journal_queue_wait_events", "journal_queue_wait_ns",
     "sample_every", "dropped_records", "trace_file",
@@ -192,6 +193,7 @@ def summarize_metadata(result: pathlib.Path) -> list[dict[str, object]]:
         namespace_active = values("namespace_wait", "bytes")
         namespace_peak = values("namespace_wait", "child_io_count")
         dirents = values("dirent_scan", "bytes")
+        dirent_errors = values("dirent_scan", "error_number")
         snapshot_items = values("snapshot_map_copy", "bytes")
         range_items = values("range_map_copy", "bytes")
         sample_every = max(
@@ -218,6 +220,18 @@ def summarize_metadata(result: pathlib.Path) -> list[dict[str, object]]:
             "dirents_scanned": scaled_sum("dirent_scan", "bytes"),
             "dirents_per_scan": (statistics.fmean(dirents)
                                   if dirents else 0.0),
+            # A DIRENT_SCAN record now exists only for a cold, from-byte-zero
+            # build attempt.  Warm hits emit no row; successful attempts are
+            # the atomic full builds, while nonzero errors are late failures
+            # that published nothing.
+            "dirent_cache_misses": (len(by_stage["dirent_scan"]) *
+                                     sample("dirent_scan")),
+            "dirent_full_builds": (
+                sum(error == 0 for error in dirent_errors) *
+                sample("dirent_scan")),
+            "dirent_build_errors": (
+                sum(error != 0 for error in dirent_errors) *
+                sample("dirent_scan")),
             "snapshot_copy_events": (
                 len(by_stage["snapshot_map_copy"]) *
                 sample("snapshot_map_copy")),

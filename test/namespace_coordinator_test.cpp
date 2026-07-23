@@ -3,6 +3,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cstring>
 #include <cstdio>
 #include <cstdlib>
 #include <thread>
@@ -145,6 +146,20 @@ void join_all(std::vector<orchfs::async::JoinHandle<Result<void>>>& handles) {
   }
 }
 
+NamespaceCoordinator::SnapshotDentry snapshot_dentry(
+    std::string_view name, InodeNumber inode, std::uint64_t offset,
+    std::uint8_t type = 1) {
+  require(name.size() <= orchfs::async::kDirectoryRecordNameCapacity,
+          "test dentry name is too long");
+  NamespaceCoordinator::SnapshotDentry entry{
+      .dentry = NamespaceCoordinator::Dentry{
+          .inode = inode, .offset = offset, .type = type},
+      .name_length = static_cast<std::uint16_t>(name.size()),
+  };
+  std::memcpy(entry.name.data(), name.data(), name.size());
+  return entry;
+}
+
 }  // namespace
 
 int main() {
@@ -265,25 +280,155 @@ int main() {
   coordinator.cache_dentry(
       400, "child",
       NamespaceCoordinator::Dentry{
-          .inode = 401, .offset = 128, .type = 1});
+          .inode = 401, .offset = 256, .type = 1},
+      512);
   const auto dentry = coordinator.find_dentry(400, "child");
-  require(dentry && dentry->inode == 401 && dentry->offset == 128,
+  require(dentry && dentry->inode == 401 && dentry->offset == 256,
           "dentry cache lookup failed");
-  coordinator.erase_dentry(400, "child");
+  coordinator.erase_dentry(400, "child", 512);
   require(!coordinator.find_dentry(400, "child"),
           "dentry cache erase failed");
 
   coordinator.cache_dentry(
       410, "first",
       NamespaceCoordinator::Dentry{
-          .inode = 411, .offset = 512, .type = 1});
+          .inode = 411, .offset = 0, .type = 1},
+      512);
   coordinator.cache_dentry(
       410, "second",
       NamespaceCoordinator::Dentry{
-          .inode = 412, .offset = 768, .type = 1});
-  coordinator.mark_directory_complete(410);
-  require(coordinator.directory_complete(410),
+          .inode = 412, .offset = 256, .type = 1},
+      512);
+  coordinator.mark_directory_complete(410, 512);
+  require(coordinator.directory_complete(410, 512),
           "directory completeness was not published");
+  auto initial_snapshot = coordinator.directory_snapshot(410, 512);
+  require(initial_snapshot && initial_snapshot.value()->byte_size == 512 &&
+              initial_snapshot.value()->entries.size() == 2 &&
+              initial_snapshot.value()->entries[0].name_view() == "first" &&
+              initial_snapshot.value()->entries[1].name_view() == "second",
+          "complete canonical directory did not build a sorted snapshot");
+
+  std::vector<NamespaceCoordinator::SnapshotDentry> unsorted;
+  unsorted.push_back(snapshot_dentry("tail", 423, 768));
+  unsorted.push_back(snapshot_dentry("head", 421, 0));
+  unsorted.push_back(snapshot_dentry("middle", 422, 256));
+  auto published = coordinator.publish_directory(420, 1024,
+                                                 std::move(unsorted));
+  require(published && published.value()->byte_size == 1024 &&
+              published.value()->entries[0].name_view() == "head" &&
+              published.value()->entries[1].name_view() == "middle" &&
+              published.value()->entries[2].name_view() == "tail",
+          "full directory publish did not sort physical offsets");
+  const auto old_snapshot = published.value();
+  std::atomic<bool> snapshot_reader_started{false};
+  std::atomic<bool> release_snapshot_reader{false};
+  std::atomic<bool> snapshot_reader_valid{true};
+  std::thread snapshot_reader([old_snapshot, &snapshot_reader_started,
+                               &release_snapshot_reader,
+                               &snapshot_reader_valid] {
+    snapshot_reader_started.store(true, std::memory_order_release);
+    while (!release_snapshot_reader.load(std::memory_order_acquire)) {
+      if (old_snapshot->byte_size != 1024 ||
+          old_snapshot->entries.size() != 3 ||
+          old_snapshot->entries[2].name_view() != "tail") {
+        snapshot_reader_valid.store(false, std::memory_order_release);
+        break;
+      }
+      std::this_thread::yield();
+    }
+  });
+  wait_until(
+      [&] { return snapshot_reader_started.load(std::memory_order_acquire); },
+      "snapshot reader did not start");
+  require(coordinator.cache_dentry(
+              420, "inserted",
+              NamespaceCoordinator::Dentry{
+                  .inode = 424, .offset = 512, .type = 1},
+              1024),
+          "complete directory update failed");
+  require(coordinator.directory_complete(420, 1024),
+          "writer update incorrectly downgraded a complete directory");
+  auto updated_snapshot = coordinator.directory_snapshot(420, 1024);
+  require(updated_snapshot && updated_snapshot.value() != old_snapshot &&
+              updated_snapshot.value()->entries.size() == 4 &&
+              updated_snapshot.value()->entries[2].name_view() == "inserted",
+          "writer update did not lazily replace the immutable snapshot");
+  require(old_snapshot->entries.size() == 3 &&
+              old_snapshot->entries[2].name_view() == "tail",
+          "snapshot invalidation changed an outstanding shared_ptr");
+  release_snapshot_reader.store(true, std::memory_order_release);
+  snapshot_reader.join();
+  require(snapshot_reader_valid.load(std::memory_order_acquire),
+          "concurrent invalidation changed an old directory snapshot");
+
+  coordinator.erase_dentry(420, "inserted", 1024);
+  auto erased_snapshot = coordinator.directory_snapshot(420, 1024);
+  require(erased_snapshot && erased_snapshot.value()->entries.size() == 3 &&
+              old_snapshot->entries.size() == 3,
+          "complete directory erase did not preserve snapshot isolation");
+  coordinator.erase_dentry(420, "missing", 1024);
+  require(!coordinator.directory_complete(420, 1024) &&
+              !coordinator.directory_snapshot(420, 1024),
+          "missing erase did not downgrade an inconsistent complete index");
+
+  std::vector<NamespaceCoordinator::SnapshotDentry> duplicate_offset;
+  duplicate_offset.push_back(snapshot_dentry("one", 431, 0));
+  duplicate_offset.push_back(snapshot_dentry("two", 432, 0));
+  require(!coordinator.publish_directory(
+              430, 512, std::move(duplicate_offset)),
+          "duplicate directory offsets were accepted");
+  std::vector<NamespaceCoordinator::SnapshotDentry> duplicate_name;
+  duplicate_name.push_back(snapshot_dentry("same", 441, 0));
+  duplicate_name.push_back(snapshot_dentry("same", 442, 256));
+  require(!coordinator.publish_directory(
+              440, 512, std::move(duplicate_name)),
+          "duplicate directory names were accepted");
+  std::vector<NamespaceCoordinator::SnapshotDentry> misaligned_offset;
+  misaligned_offset.push_back(snapshot_dentry("bad", 446, 128));
+  require(!coordinator.publish_directory(
+              445, 512, std::move(misaligned_offset)),
+          "misaligned directory offset was accepted");
+  std::vector<NamespaceCoordinator::SnapshotDentry> invalid_length(1);
+  invalid_length.front().dentry =
+      NamespaceCoordinator::Dentry{.inode = 448, .offset = 0, .type = 1};
+  invalid_length.front().name_length = static_cast<std::uint16_t>(
+      invalid_length.front().name.size() + 1);
+  require(!coordinator.publish_directory(
+              447, 512, std::move(invalid_length)),
+          "invalid directory name length was accepted");
+
+  std::vector<NamespaceCoordinator::SnapshotDentry> canonical;
+  canonical.push_back(snapshot_dentry("left", 461, 0));
+  canonical.push_back(snapshot_dentry("right", 462, 256));
+  require(static_cast<bool>(coordinator.publish_directory(
+              460, 512, std::move(canonical))),
+          "canonical collision fixture did not publish");
+  require(!coordinator.cache_dentry(
+              460, "collision",
+              NamespaceCoordinator::Dentry{
+                  .inode = 463, .offset = 0, .type = 1},
+              512) &&
+              !coordinator.directory_complete(460, 512),
+          "writer offset collision did not downgrade the canonical index");
+
+  const std::string embedded_nul_name{"bad\0name", 8};
+  require(!coordinator.cache_dentry(
+              470, embedded_nul_name,
+              NamespaceCoordinator::Dentry{
+                  .inode = 471, .offset = 0, .type = 1},
+              256) &&
+              !coordinator.find_dentry(470, embedded_nul_name),
+          "embedded-NUL directory name entered the canonical index");
+
+  std::vector<NamespaceCoordinator::SnapshotDentry> sized;
+  sized.push_back(snapshot_dentry("only", 451, 0));
+  require(static_cast<bool>(
+              coordinator.publish_directory(450, 256, std::move(sized))),
+          "authoritative-size snapshot publish failed");
+  require(!coordinator.directory_snapshot(450, 512) &&
+              !coordinator.directory_complete(450, 256),
+          "byte-size mismatch did not invalidate the canonical index");
 
   orchfs::async::FileStat snapshot{};
   snapshot.inode = 501;

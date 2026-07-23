@@ -21,7 +21,9 @@ extern "C" {
 #include <fcntl.h>
 #include <memory>
 #include <new>
+#include <limits>
 #include <span>
+#include <string>
 #include <string_view>
 #include <sys/stat.h>
 #include <utility>
@@ -50,6 +52,7 @@ struct BlockState {
 
 struct FileState {
   std::int64_t size{};
+  std::int32_t type{ORCHFS_CORE_REGULAR};
   std::vector<BlockState> blocks;
 };
 
@@ -63,6 +66,10 @@ std::atomic<bool> fail_allocation{false};
 std::atomic<bool> migration_candidate{false};
 std::atomic<std::size_t> block_query_count{0};
 std::atomic<std::size_t> strata_ensure_count{0};
+std::atomic<std::size_t> device_read_count{0};
+std::atomic<std::size_t> device_fail_after_reads{
+    std::numeric_limits<std::size_t>::max()};
+std::atomic<std::int64_t> first_device_read_offset{-1};
 thread_local orchfs_log_transaction* bound_transaction{};
 
 struct PendingPmem {
@@ -106,6 +113,7 @@ BlockState ssd_block(std::size_t block) {
 void reset_ssd(std::size_t size) {
   file_state = {};
   file_state.size = static_cast<std::int64_t>(size);
+  file_state.type = ORCHFS_CORE_REGULAR;
   file_state.blocks.resize((size + kBlockSize - 1) / kBlockSize);
   std::fill(pmem.begin(), pmem.end(), std::byte{});
   std::fill(device.begin(), device.end(), std::byte{});
@@ -121,11 +129,16 @@ void reset_ssd(std::size_t size) {
   device_flush_count.store(0, std::memory_order_release);
   fail_allocation.store(false, std::memory_order_release);
   strata_ensure_count.store(0, std::memory_order_release);
+  device_read_count.store(0, std::memory_order_release);
+  device_fail_after_reads.store(std::numeric_limits<std::size_t>::max(),
+                                std::memory_order_release);
+  first_device_read_offset.store(-1, std::memory_order_release);
 }
 
 void reset_virtual(std::size_t size) {
   file_state = {};
   file_state.size = static_cast<std::int64_t>(size);
+  file_state.type = ORCHFS_CORE_REGULAR;
   file_state.blocks.resize((size + kBlockSize - 1) / kBlockSize);
   std::fill(pmem.begin(), pmem.end(), std::byte{});
   std::fill(device.begin(), device.end(), std::byte{});
@@ -138,6 +151,40 @@ void reset_virtual(std::size_t size) {
   device_flush_count.store(0, std::memory_order_release);
   fail_allocation.store(false, std::memory_order_release);
   strata_ensure_count.store(0, std::memory_order_release);
+  device_read_count.store(0, std::memory_order_release);
+  device_fail_after_reads.store(std::numeric_limits<std::size_t>::max(),
+                                std::memory_order_release);
+  first_device_read_offset.store(-1, std::memory_order_release);
+}
+
+void reset_directory_ssd(std::span<const orchfs_core_dirent> entries) {
+  const std::size_t size = entries.size_bytes();
+  require(size <= device.size(), "directory fixture exceeds fake device");
+  file_state = {};
+  file_state.size = static_cast<std::int64_t>(size);
+  file_state.type = ORCHFS_CORE_DIRECTORY;
+  file_state.blocks.resize((size + kBlockSize - 1) / kBlockSize);
+  std::fill(pmem.begin(), pmem.end(), std::byte{});
+  std::fill(device.begin(), device.end(), std::byte{});
+  for (std::size_t block = 0; block < file_state.blocks.size(); ++block) {
+    file_state.blocks[block] = ssd_block(block);
+  }
+  std::memcpy(device.data(), entries.data(), size);
+  device_error.store(0, std::memory_order_release);
+  device_durability.store(ORCHFS_DEVICE_DURABILITY_COMPLETION,
+                          std::memory_order_release);
+  device_flush_count.store(0, std::memory_order_release);
+  fail_allocation.store(false, std::memory_order_release);
+  strata_ensure_count.store(0, std::memory_order_release);
+  device_read_count.store(0, std::memory_order_release);
+  device_fail_after_reads.store(std::numeric_limits<std::size_t>::max(),
+                                std::memory_order_release);
+  first_device_read_offset.store(-1, std::memory_order_release);
+}
+
+void reset_device_read_observation() {
+  device_read_count.store(0, std::memory_order_release);
+  first_device_read_offset.store(-1, std::memory_order_release);
 }
 
 void copy_mapping(std::size_t block, orchfs_core_block* output) {
@@ -325,8 +372,10 @@ extern "C" int orchfs_core_snapshot(
   output->size = file_state.size;
   output->index_root = 1;
   output->link_count = 1;
-  output->mode = S_IFREG | 0644;
-  output->type = ORCHFS_CORE_REGULAR;
+  output->mode = (file_state.type == ORCHFS_CORE_DIRECTORY ? S_IFDIR
+                                                           : S_IFREG) |
+                 0644;
+  output->type = file_state.type;
   return 0;
 }
 
@@ -449,9 +498,18 @@ extern "C" int orchfs_core_set_orphan(std::int64_t, int) { return ENOTSUP; }
 extern "C" int submit_read_data_from_devs(
     void* destination, std::int64_t length, std::int64_t offset,
     orchfs_device_completion_fn completion, void* context) {
+  const std::size_t ordinal =
+      device_read_count.fetch_add(1, std::memory_order_acq_rel);
+  if (ordinal == 0) {
+    first_device_read_offset.store(offset, std::memory_order_release);
+  }
   const int error = device_error.load(std::memory_order_acquire);
   if (error != 0) {
     return error;
+  }
+  if (ordinal >=
+      device_fail_after_reads.load(std::memory_order_acquire)) {
+    return EIO;
   }
   if (offset < 0 || length < 0 ||
       static_cast<std::uint64_t>(offset) +
@@ -573,6 +631,11 @@ int main() {
   auto core_result = orchfs::async::KfsCoroutineCore::create(*runtime);
   require(static_cast<bool>(core_result), "KFS core create failed");
   auto core = std::move(core_result).value();
+
+  const std::string embedded_nul_path{"/bad\0name", 9};
+  auto embedded_nul_stat = run(*runtime, core->stat(embedded_nul_path));
+  require(!embedded_nul_stat && embedded_nul_stat.error().value() == EINVAL,
+          "embedded-NUL path reached the namespace cache");
 
   constexpr std::array<std::size_t, 10> boundaries{
       1, 511, 512, 513, 4095, 4096, 4097, 32767, 32768, 32769};
@@ -859,6 +922,154 @@ int main() {
 
   auto idle = run(*runtime, core->migrate(1));
   require(idle && !idle.value(), "empty migration queue was not idle");
+
+  constexpr std::size_t directory_slots = 140;
+  std::vector<orchfs_core_dirent> directory_entries(directory_slots);
+  std::vector<std::string> live_names;
+  std::vector<std::uint64_t> live_offsets;
+  for (std::size_t index = 0; index < directory_entries.size(); ++index) {
+    auto& entry = directory_entries[index];
+    entry.offset = static_cast<std::int64_t>(
+        index * ORCHFS_CORE_DIRENT_SIZE);
+    if (index % 11 == 5 || index == directory_entries.size() - 1) {
+      entry.type = 0;
+      continue;
+    }
+    const std::string name = "entry-" + std::to_string(index);
+    entry.inode = static_cast<std::int64_t>(1000 + index);
+    entry.name_length = static_cast<std::uint16_t>(name.size());
+    entry.type = ORCHFS_CORE_REGULAR;
+    std::memcpy(entry.name, name.data(), name.size());
+    live_names.push_back(name);
+    live_offsets.push_back(index * ORCHFS_CORE_DIRENT_SIZE);
+  }
+  reset_directory_ssd(directory_entries);
+  const std::uint64_t directory_bytes = directory_entries.size() *
+      ORCHFS_CORE_DIRENT_SIZE;
+
+  auto zero_capacity = run(
+      *runtime,
+      core->read_directory(
+          kInode, 0, std::span<orchfs::async::DirectoryRecord>{}));
+  require(zero_capacity && zero_capacity.value().count == 0 &&
+              zero_capacity.value().next_cursor == 0 &&
+              device_read_count.load(std::memory_order_acquire) == 0,
+          "zero-capacity readdir scanned or advanced the directory");
+
+  std::array<orchfs::async::DirectoryRecord, 4> tail_records{};
+  auto at_directory_eof = run(
+      *runtime,
+      core->read_directory(kInode, directory_bytes, tail_records));
+  require(at_directory_eof && at_directory_eof.value().count == 0 &&
+              at_directory_eof.value().next_cursor == directory_bytes &&
+              device_read_count.load(std::memory_order_acquire) == 0,
+          "readdir at EOF scanned or changed the cursor");
+  auto past_directory_eof = run(
+      *runtime,
+      core->read_directory(
+          kInode, directory_bytes + ORCHFS_CORE_DIRENT_SIZE, tail_records));
+  require(past_directory_eof && past_directory_eof.value().count == 0 &&
+              past_directory_eof.value().next_cursor ==
+                  directory_bytes + ORCHFS_CORE_DIRENT_SIZE &&
+              device_read_count.load(std::memory_order_acquire) == 0,
+          "readdir past EOF did not preserve its input cursor");
+
+  constexpr std::uint64_t late_cursor =
+      128U * ORCHFS_CORE_DIRENT_SIZE;
+  reset_device_read_observation();
+  device_fail_after_reads.store(1, std::memory_order_release);
+  auto late_fault = run(
+      *runtime, core->read_directory(kInode, late_cursor, tail_records));
+  require(!late_fault && late_fault.error().value() == EIO &&
+              device_read_count.load(std::memory_order_acquire) >= 2 &&
+              first_device_read_offset.load(std::memory_order_acquire) == 0,
+          "late directory fault did not fail an all-from-zero build");
+
+  device_fail_after_reads.store(std::numeric_limits<std::size_t>::max(),
+                                std::memory_order_release);
+  reset_device_read_observation();
+  auto cold_tail = run(
+      *runtime, core->read_directory(kInode, late_cursor, tail_records));
+  require(cold_tail && cold_tail.value().count == tail_records.size() &&
+              device_read_count.load(std::memory_order_acquire) != 0 &&
+              first_device_read_offset.load(std::memory_order_acquire) == 0,
+          "small cold readdir did not rebuild the complete directory");
+  const auto expected_tail = std::lower_bound(
+      live_offsets.begin(), live_offsets.end(), late_cursor);
+  require(static_cast<std::size_t>(live_offsets.end() - expected_tail) >=
+              tail_records.size(),
+          "directory fixture has too few tail entries");
+  const std::size_t tail_index = static_cast<std::size_t>(
+      expected_tail - live_offsets.begin());
+  for (std::size_t index = 0; index < tail_records.size(); ++index) {
+    require(std::string_view(tail_records[index].name.data(),
+                             tail_records[index].name_length) ==
+                    live_names[tail_index + index] &&
+                tail_records[index].offset == static_cast<std::int64_t>(
+                    live_offsets[tail_index + index] +
+                    ORCHFS_CORE_DIRENT_SIZE),
+            "cold readdir returned the wrong offset-ordered tail");
+  }
+
+  const std::size_t cold_device_reads =
+      device_read_count.load(std::memory_order_acquire);
+  std::vector<orchfs::async::DirectoryRecord> all_records(
+      live_names.size() + 4);
+  auto warm_full = run(
+      *runtime, core->read_directory(kInode, 0, all_records));
+  require(warm_full && warm_full.value().count == live_names.size() &&
+              warm_full.value().next_cursor == directory_bytes &&
+              device_read_count.load(std::memory_order_acquire) ==
+                  cold_device_reads,
+          "warm readdir read the device or mishandled trailing tombstones");
+  for (std::size_t index = 0; index < live_names.size(); ++index) {
+    require(std::string_view(all_records[index].name.data(),
+                             all_records[index].name_length) ==
+                    live_names[index] &&
+                all_records[index].offset == static_cast<std::int64_t>(
+                    live_offsets[index] + ORCHFS_CORE_DIRENT_SIZE),
+            "warm readdir exposed a tombstone or changed physical order");
+  }
+
+  auto misaligned_directory_cursor = run(
+      *runtime, core->read_directory(kInode, 1, tail_records));
+  require(!misaligned_directory_cursor &&
+              misaligned_directory_cursor.error().value() == EINVAL,
+          "misaligned directory cursor was accepted");
+
+  for (const std::size_t capacity : {std::size_t{1}, std::size_t{2}}) {
+    std::uint64_t page_cursor = 0;
+    std::size_t observed = 0;
+    while (page_cursor < directory_bytes) {
+      std::array<orchfs::async::DirectoryRecord, 2> page{};
+      const auto before = page_cursor;
+      auto page_result = run(
+          *runtime,
+          core->read_directory(
+              kInode, page_cursor,
+              std::span<orchfs::async::DirectoryRecord>(page).first(
+                  capacity)));
+      require(page_result && page_result.value().count <= capacity &&
+                  page_result.value().next_cursor > before,
+              "paginated readdir did not advance its physical cookie");
+      for (std::size_t index = 0; index < page_result.value().count;
+           ++index) {
+        require(observed < live_names.size() &&
+                    std::string_view(page[index].name.data(),
+                                     page[index].name_length) ==
+                        live_names[observed] &&
+                    page[index].offset == static_cast<std::int64_t>(
+                        live_offsets[observed] + ORCHFS_CORE_DIRENT_SIZE),
+                "capacity-1/2 pagination duplicated or skipped an entry");
+        ++observed;
+      }
+      page_cursor = page_result.value().next_cursor;
+    }
+    require(observed == live_names.size() && page_cursor == directory_bytes &&
+                device_read_count.load(std::memory_order_acquire) ==
+                    cold_device_reads,
+            "capacity-1/2 pagination missed EOF or read the device");
+  }
 
   core.reset();
   runtime->request_stop();

@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cstring>
 #include <limits>
 #include <new>
 #include <utility>
@@ -14,6 +15,18 @@ namespace {
 
 constexpr std::uint64_t kWholeInodeRange =
     std::numeric_limits<std::uint64_t>::max();
+
+bool valid_directory_byte_size(std::uint64_t byte_size) noexcept {
+  return byte_size % kDirectoryStorageRecordSize == 0;
+}
+
+bool valid_dentry_offset(std::uint64_t offset,
+                         std::uint64_t byte_size) noexcept {
+  return valid_directory_byte_size(byte_size) &&
+      offset % kDirectoryStorageRecordSize == 0 &&
+      byte_size >= kDirectoryStorageRecordSize &&
+      offset <= byte_size - kDirectoryStorageRecordSize;
+}
 
 }  // namespace
 
@@ -239,14 +252,34 @@ NamespaceCoordinator::find_dentry(InodeNumber parent, std::string_view name) {
 }
 
 bool NamespaceCoordinator::cache_dentry(
-    InodeNumber parent, std::string_view name, Dentry dentry) noexcept {
+    InodeNumber parent, std::string_view name, Dentry dentry,
+    std::uint64_t byte_size) noexcept {
   if (parent < 0) {
     return false;
   }
   auto& shard = dentries_[shard_index(parent)];
   std::lock_guard lock(shard.mutex);
+  if (name.empty() || name.size() > kDirectoryRecordNameCapacity ||
+      name.find('\0') != std::string_view::npos ||
+      !valid_dentry_offset(dentry.offset, byte_size)) {
+    shard.directories.erase(parent);
+    return false;
+  }
   try {
     auto& directory = shard.directories[parent];
+    directory.snapshot.reset();
+    directory.byte_size = byte_size;
+    if (directory.complete &&
+        std::any_of(directory.names.begin(), directory.names.end(),
+                    [name, dentry](const auto& item) {
+                      return item.first != name &&
+                          item.second.offset == dentry.offset;
+                    })) {
+      directory.names.clear();
+      directory.byte_size = 0;
+      directory.complete = false;
+      return false;
+    }
     if (const auto found = directory.names.find(name);
         found != directory.names.end()) {
       found->second = dentry;
@@ -256,40 +289,67 @@ bool NamespaceCoordinator::cache_dentry(
     return true;
   } catch (const std::bad_alloc&) {
     // The cache is an optimization; on allocation pressure the durable
-    // directory remains authoritative.  Preserve positive entries populated
-    // by concurrent readers, but force future misses back to a durable scan.
+    // directory remains authoritative.  A writer may already have changed
+    // that directory, so no part of the old canonical index is safe to keep.
     if (const auto found = shard.directories.find(parent);
         found != shard.directories.end()) {
+      found->second.names.clear();
+      found->second.byte_size = 0;
       found->second.complete = false;
+      found->second.snapshot.reset();
     }
     return false;
   }
 }
 
-bool NamespaceCoordinator::directory_complete(InodeNumber directory) noexcept {
-  if (directory < 0) {
+bool NamespaceCoordinator::directory_complete(
+    InodeNumber directory, std::uint64_t byte_size) noexcept {
+  if (directory < 0 || !valid_directory_byte_size(byte_size)) {
     return false;
   }
   auto& shard = dentries_[shard_index(directory)];
   std::lock_guard lock(shard.mutex);
   const auto found = shard.directories.find(directory);
-  return found != shard.directories.end() && found->second.complete;
+  if (found == shard.directories.end() || !found->second.complete) {
+    return false;
+  }
+  if (found->second.byte_size == byte_size) {
+    return true;
+  }
+  found->second.names.clear();
+  found->second.byte_size = 0;
+  found->second.complete = false;
+  found->second.snapshot.reset();
+  return false;
 }
 
 void NamespaceCoordinator::erase_dentry(
-    InodeNumber parent, std::string_view name) noexcept {
+    InodeNumber parent, std::string_view name,
+    std::uint64_t byte_size) noexcept {
   if (parent < 0) {
     return;
   }
   auto& shard = dentries_[shard_index(parent)];
   std::lock_guard lock(shard.mutex);
+  if (!valid_directory_byte_size(byte_size)) {
+    shard.directories.erase(parent);
+    return;
+  }
   const auto directory = shard.directories.find(parent);
   if (directory == shard.directories.end()) {
     return;
   }
-  if (const auto found = directory->second.names.find(name);
-      found != directory->second.names.end()) {
+  directory->second.snapshot.reset();
+  directory->second.byte_size = byte_size;
+  const auto found = directory->second.names.find(name);
+  if (found != directory->second.names.end()) {
     directory->second.names.erase(found);
+  } else if (directory->second.complete) {
+    directory->second.names.clear();
+    directory->second.byte_size = 0;
+    directory->second.complete = false;
+    directory->second.snapshot.reset();
+    return;
   }
   if (directory->second.names.empty() && !directory->second.complete) {
     shard.directories.erase(directory);
@@ -305,18 +365,183 @@ void NamespaceCoordinator::erase_directory(InodeNumber directory) noexcept {
   shard.directories.erase(directory);
 }
 
-void NamespaceCoordinator::mark_directory_complete(
+void NamespaceCoordinator::invalidate_directory(
     InodeNumber directory) noexcept {
   if (directory < 0) {
     return;
   }
   auto& shard = dentries_[shard_index(directory)];
   std::lock_guard lock(shard.mutex);
+  shard.directories.erase(directory);
+}
+
+void NamespaceCoordinator::mark_directory_complete(
+    InodeNumber directory, std::uint64_t byte_size) noexcept {
+  if (directory < 0) {
+    return;
+  }
+  auto& shard = dentries_[shard_index(directory)];
+  std::lock_guard lock(shard.mutex);
+  if (!valid_directory_byte_size(byte_size)) {
+    shard.directories.erase(directory);
+    return;
+  }
   try {
     auto& index = shard.directories[directory];
+    if (std::any_of(index.names.begin(), index.names.end(),
+                    [byte_size](const auto& item) {
+                      return !valid_dentry_offset(
+                          item.second.offset, byte_size);
+                    })) {
+      shard.directories.erase(directory);
+      return;
+    }
+    index.byte_size = byte_size;
     index.complete = true;
+    index.snapshot.reset();
   } catch (const std::bad_alloc&) {
     shard.directories.erase(directory);
+  }
+}
+
+Result<std::shared_ptr<const NamespaceCoordinator::DirectorySnapshot>>
+NamespaceCoordinator::directory_snapshot(
+    InodeNumber directory, std::uint64_t byte_size) noexcept {
+  if (directory < 0 || !valid_directory_byte_size(byte_size)) {
+    return errno_failure<std::shared_ptr<const DirectorySnapshot>>(EINVAL);
+  }
+  auto& shard = dentries_[shard_index(directory)];
+  std::lock_guard lock(shard.mutex);
+  const auto found = shard.directories.find(directory);
+  if (found == shard.directories.end() || !found->second.complete) {
+    return errno_failure<std::shared_ptr<const DirectorySnapshot>>(ENOENT);
+  }
+  auto& index = found->second;
+  if (index.byte_size != byte_size) {
+    index.names.clear();
+    index.byte_size = 0;
+    index.complete = false;
+    index.snapshot.reset();
+    return errno_failure<std::shared_ptr<const DirectorySnapshot>>(ENOENT);
+  }
+  if (index.snapshot != nullptr) {
+    return Result<std::shared_ptr<const DirectorySnapshot>>::success(
+        index.snapshot);
+  }
+
+  try {
+    std::vector<SnapshotDentry> entries;
+    entries.reserve(index.names.size());
+    for (const auto& [name, dentry] : index.names) {
+      if (name.empty() || name.size() > kDirectoryRecordNameCapacity ||
+          name.find('\0') != std::string::npos ||
+          !valid_dentry_offset(dentry.offset, byte_size)) {
+        index.names.clear();
+        index.byte_size = 0;
+        index.complete = false;
+        return errno_failure<std::shared_ptr<const DirectorySnapshot>>(EIO);
+      }
+      SnapshotDentry entry{.dentry = dentry,
+                           .name_length =
+                               static_cast<std::uint16_t>(name.size())};
+      std::memcpy(entry.name.data(), name.data(), name.size());
+      entries.push_back(entry);
+    }
+    std::sort(entries.begin(), entries.end(),
+              [](const SnapshotDentry& left, const SnapshotDentry& right) {
+                if (left.dentry.offset != right.dentry.offset) {
+                  return left.dentry.offset < right.dentry.offset;
+                }
+                return left.name_view() < right.name_view();
+              });
+    if (std::adjacent_find(
+            entries.begin(), entries.end(),
+            [](const SnapshotDentry& left, const SnapshotDentry& right) {
+              return left.dentry.offset == right.dentry.offset;
+            }) != entries.end()) {
+      index.names.clear();
+      index.byte_size = 0;
+      index.complete = false;
+      index.snapshot.reset();
+      return errno_failure<std::shared_ptr<const DirectorySnapshot>>(EIO);
+    }
+    auto built = std::make_shared<DirectorySnapshot>(DirectorySnapshot{
+        .byte_size = byte_size, .entries = std::move(entries)});
+    index.snapshot = built;
+    return Result<std::shared_ptr<const DirectorySnapshot>>::success(
+        std::move(built));
+  } catch (const std::bad_alloc&) {
+    index.names.clear();
+    index.byte_size = 0;
+    index.complete = false;
+    index.snapshot.reset();
+    return errno_failure<std::shared_ptr<const DirectorySnapshot>>(ENOMEM);
+  }
+}
+
+Result<std::shared_ptr<const NamespaceCoordinator::DirectorySnapshot>>
+NamespaceCoordinator::publish_directory(
+    InodeNumber directory, std::uint64_t byte_size,
+    std::vector<SnapshotDentry> entries) noexcept {
+  if (directory < 0 || !valid_directory_byte_size(byte_size)) {
+    return errno_failure<std::shared_ptr<const DirectorySnapshot>>(EINVAL);
+  }
+  for (const auto& entry : entries) {
+    if (entry.name_length == 0 || entry.name_length > entry.name.size() ||
+        std::memchr(entry.name.data(), '\0', entry.name_length) != nullptr ||
+        !valid_dentry_offset(entry.dentry.offset, byte_size)) {
+      auto& shard = dentries_[shard_index(directory)];
+      std::lock_guard lock(shard.mutex);
+      shard.directories.erase(directory);
+      return errno_failure<std::shared_ptr<const DirectorySnapshot>>(EIO);
+    }
+  }
+
+  auto& shard = dentries_[shard_index(directory)];
+  try {
+    std::sort(entries.begin(), entries.end(),
+              [](const SnapshotDentry& left, const SnapshotDentry& right) {
+                if (left.dentry.offset != right.dentry.offset) {
+                  return left.dentry.offset < right.dentry.offset;
+                }
+                return left.name_view() < right.name_view();
+              });
+    if (std::adjacent_find(
+            entries.begin(), entries.end(),
+            [](const SnapshotDentry& left, const SnapshotDentry& right) {
+              return left.dentry.offset == right.dentry.offset;
+            }) != entries.end()) {
+      std::lock_guard lock(shard.mutex);
+      shard.directories.erase(directory);
+      return errno_failure<std::shared_ptr<const DirectorySnapshot>>(EIO);
+    }
+    DirectoryIndex replacement;
+    replacement.names.reserve(entries.size());
+    for (const auto& entry : entries) {
+      const auto [ignored, inserted] = replacement.names.emplace(
+          std::string(entry.name_view()), entry.dentry);
+      (void)ignored;
+      if (!inserted) {
+        std::lock_guard lock(shard.mutex);
+        shard.directories.erase(directory);
+        return errno_failure<std::shared_ptr<const DirectorySnapshot>>(EIO);
+      }
+    }
+    auto built = std::make_shared<DirectorySnapshot>(DirectorySnapshot{
+        .byte_size = byte_size, .entries = std::move(entries)});
+    replacement.byte_size = byte_size;
+    replacement.complete = true;
+    replacement.snapshot = built;
+    {
+      std::lock_guard lock(shard.mutex);
+      shard.directories.insert_or_assign(directory, std::move(replacement));
+    }
+    return Result<std::shared_ptr<const DirectorySnapshot>>::success(
+        std::move(built));
+  } catch (const std::bad_alloc&) {
+    std::lock_guard lock(shard.mutex);
+    shard.directories.erase(directory);
+    return errno_failure<std::shared_ptr<const DirectorySnapshot>>(ENOMEM);
   }
 }
 
