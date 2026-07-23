@@ -61,17 +61,33 @@ FileState file_state;
 std::vector<std::byte> pmem(kPmemSize);
 std::vector<std::byte> device(4 * 1024 * 1024);
 std::atomic<int> device_error{0};
+std::atomic<int> device_write_error{0};
+std::atomic<int> device_flush_error{0};
 std::atomic<int> device_durability{ORCHFS_DEVICE_DURABILITY_COMPLETION};
 std::atomic<std::size_t> device_flush_count{0};
+std::atomic<std::size_t> device_write_count{0};
+std::atomic<std::size_t> device_write_bytes{0};
 std::atomic<bool> fail_allocation{false};
 std::atomic<bool> migration_candidate{false};
 std::atomic<std::size_t> block_query_count{0};
 std::atomic<std::size_t> strata_ensure_count{0};
+std::atomic<std::size_t> strata_ensure_fail_ordinal{
+    std::numeric_limits<std::size_t>::max()};
+std::atomic<bool> strata_ensure_leaves_ssd{false};
+std::atomic<std::size_t> transaction_create_count{0};
+std::atomic<std::size_t> transaction_commit_count{0};
+std::atomic<std::size_t> transaction_abort_count{0};
+std::atomic<int> transaction_commit_error{0};
 std::atomic<std::size_t> inode_snapshot_count{0};
 std::atomic<std::size_t> device_read_count{0};
 std::atomic<std::size_t> device_fail_after_reads{
     std::numeric_limits<std::size_t>::max()};
 std::atomic<std::int64_t> first_device_read_offset{-1};
+std::atomic<std::size_t> event_sequence{0};
+std::atomic<std::size_t> last_device_write_sequence{0};
+std::atomic<std::size_t> last_flush_sequence{0};
+std::atomic<std::size_t> last_persist_sequence{0};
+std::atomic<std::size_t> last_commit_sequence{0};
 thread_local orchfs_log_transaction* bound_transaction{};
 
 struct PendingPmem {
@@ -112,6 +128,56 @@ BlockState ssd_block(std::size_t block) {
   return state;
 }
 
+void reset_write_observation() {
+  device_write_error.store(0, std::memory_order_release);
+  device_flush_error.store(0, std::memory_order_release);
+  device_write_count.store(0, std::memory_order_release);
+  device_write_bytes.store(0, std::memory_order_release);
+  strata_ensure_fail_ordinal.store(
+      std::numeric_limits<std::size_t>::max(), std::memory_order_release);
+  strata_ensure_leaves_ssd.store(false, std::memory_order_release);
+  transaction_create_count.store(0, std::memory_order_release);
+  transaction_commit_count.store(0, std::memory_order_release);
+  transaction_abort_count.store(0, std::memory_order_release);
+  transaction_commit_error.store(0, std::memory_order_release);
+  event_sequence.store(0, std::memory_order_release);
+  last_device_write_sequence.store(0, std::memory_order_release);
+  last_flush_sequence.store(0, std::memory_order_release);
+  last_persist_sequence.store(0, std::memory_order_release);
+  last_commit_sequence.store(0, std::memory_order_release);
+}
+
+void reset_path_observation() {
+  reset_write_observation();
+  device_error.store(0, std::memory_order_release);
+  device_durability.store(ORCHFS_DEVICE_DURABILITY_COMPLETION,
+                          std::memory_order_release);
+  device_flush_count.store(0, std::memory_order_release);
+  block_query_count.store(0, std::memory_order_release);
+  strata_ensure_count.store(0, std::memory_order_release);
+  device_read_count.store(0, std::memory_order_release);
+  device_fail_after_reads.store(std::numeric_limits<std::size_t>::max(),
+                                std::memory_order_release);
+  first_device_read_offset.store(-1, std::memory_order_release);
+}
+
+std::size_t allocated_strata_pages() {
+  std::size_t count = 0;
+  for (const auto& block : file_state.blocks) {
+    if (block.type != ORCHFS_CORE_STRATA_BLOCK) {
+      continue;
+    }
+    count += static_cast<std::size_t>(std::count_if(
+        block.nvm.begin(), block.nvm.end(),
+        [](std::int64_t offset) { return offset >= 0; }));
+  }
+  return count;
+}
+
+std::size_t record_event() {
+  return event_sequence.fetch_add(1, std::memory_order_acq_rel) + 1;
+}
+
 void reset_ssd(std::size_t size) {
   file_state = {};
   file_state.size = static_cast<std::int64_t>(size);
@@ -135,6 +201,7 @@ void reset_ssd(std::size_t size) {
   device_fail_after_reads.store(std::numeric_limits<std::size_t>::max(),
                                 std::memory_order_release);
   first_device_read_offset.store(-1, std::memory_order_release);
+  reset_write_observation();
 }
 
 void reset_virtual(std::size_t size) {
@@ -157,6 +224,7 @@ void reset_virtual(std::size_t size) {
   device_fail_after_reads.store(std::numeric_limits<std::size_t>::max(),
                                 std::memory_order_release);
   first_device_read_offset.store(-1, std::memory_order_release);
+  reset_write_observation();
 }
 
 void reset_directory_ssd(std::span<const orchfs_core_dirent> entries) {
@@ -182,6 +250,7 @@ void reset_directory_ssd(std::span<const orchfs_core_dirent> entries) {
   device_fail_after_reads.store(std::numeric_limits<std::size_t>::max(),
                                 std::memory_order_release);
   first_device_read_offset.store(-1, std::memory_order_release);
+  reset_write_observation();
 }
 
 void reset_device_read_observation() {
@@ -281,6 +350,7 @@ extern "C" int orchfs_log_transaction_create(
     transaction->original_size = file_state.size;
     transaction->original_blocks = file_state.blocks;
     *output = transaction.release();
+    transaction_create_count.fetch_add(1, std::memory_order_relaxed);
     return 0;
   } catch (const std::bad_alloc&) {
     return ENOMEM;
@@ -326,6 +396,14 @@ extern "C" int orchfs_log_transaction_commit(
     orchfs_log_transaction* transaction) {
   if (transaction == nullptr) {
     return EINVAL;
+  }
+  transaction_commit_count.fetch_add(1, std::memory_order_relaxed);
+  last_commit_sequence.store(record_event(), std::memory_order_release);
+  const int injected_error =
+      transaction_commit_error.load(std::memory_order_acquire);
+  if (injected_error != 0) {
+    orchfs_log_transaction_abort(transaction);
+    return injected_error;
   }
   for (const auto& write : transaction->pmem_writes) {
     std::copy(write.bytes.begin(), write.bytes.end(),
@@ -379,6 +457,7 @@ extern "C" void orchfs_log_transaction_abort(
   }
   file_state.size = transaction->original_size;
   file_state.blocks = std::move(transaction->original_blocks);
+  transaction_abort_count.fetch_add(1, std::memory_order_relaxed);
   delete transaction;
 }
 
@@ -452,11 +531,21 @@ extern "C" int orchfs_core_ensure_strata(
       static_cast<std::size_t>(block) >= file_state.blocks.size()) {
     return EINVAL;
   }
-  strata_ensure_count.fetch_add(1, std::memory_order_relaxed);
+  const std::size_t ordinal =
+      strata_ensure_count.fetch_add(1, std::memory_order_acq_rel);
+  if (ordinal ==
+      strata_ensure_fail_ordinal.load(std::memory_order_acquire)) {
+    return EIO;
+  }
   auto& state = file_state.blocks[static_cast<std::size_t>(block)];
   if (state.type != ORCHFS_CORE_SSD_BLOCK &&
       state.type != ORCHFS_CORE_STRATA_BLOCK) {
     return EINVAL;
+  }
+  if (strata_ensure_leaves_ssd.load(std::memory_order_acquire) &&
+      state.type == ORCHFS_CORE_SSD_BLOCK) {
+    copy_mapping(static_cast<std::size_t>(block), output);
+    return 0;
   }
   state.type = ORCHFS_CORE_STRATA_BLOCK;
   const std::size_t first_page = static_cast<std::size_t>(start) / kPageSize;
@@ -509,7 +598,10 @@ extern "C" int orchfs_core_sync_inode(std::int64_t inode) {
   return inode == kInode ? 0 : ENOENT;
 }
 
-extern "C" int orchfs_core_persist_pmem() { return 0; }
+extern "C" int orchfs_core_persist_pmem() {
+  last_persist_sequence.store(record_event(), std::memory_order_release);
+  return 0;
+}
 
 extern "C" std::int64_t orchfs_core_root_inode(void) { return kInode; }
 
@@ -556,6 +648,11 @@ extern "C" int submit_write_data_to_devs(
   if (error != 0) {
     return error;
   }
+  const int injected_error =
+      device_write_error.load(std::memory_order_acquire);
+  if (injected_error != 0) {
+    return injected_error;
+  }
   if (offset < 0 || length < 0 ||
       static_cast<std::uint64_t>(offset) +
               static_cast<std::uint64_t>(length) >
@@ -564,6 +661,10 @@ extern "C" int submit_write_data_to_devs(
   }
   std::memcpy(device.data() + offset, source,
               static_cast<std::size_t>(length));
+  device_write_count.fetch_add(1, std::memory_order_relaxed);
+  device_write_bytes.fetch_add(static_cast<std::size_t>(length),
+                               std::memory_order_relaxed);
+  last_device_write_sequence.store(record_event(), std::memory_order_release);
   completion(context, 0, static_cast<std::size_t>(length));
   return 0;
 }
@@ -574,7 +675,13 @@ extern "C" int submit_device_sync(
   if (error != 0) {
     return error;
   }
+  const int injected_error =
+      device_flush_error.load(std::memory_order_acquire);
+  if (injected_error != 0) {
+    return injected_error;
+  }
   device_flush_count.fetch_add(1, std::memory_order_relaxed);
+  last_flush_sequence.store(record_event(), std::memory_order_release);
   completion(context, 0, 0);
   return 0;
 }
@@ -684,22 +791,57 @@ int main() {
   }
 
   reset_ssd(file_size);
-  const auto strata_before_large =
-      strata_ensure_count.load(std::memory_order_acquire);
-  std::vector<std::byte> large_partial(kBlockSize + 1, std::byte{0x63});
+  std::vector<std::byte> large_expected(
+      device.begin(), device.begin() + file_size);
+  std::vector<std::byte> large_partial(2 * kBlockSize, std::byte{0x63});
   auto large_partial_write = run(
       *runtime, core->write(kInode, 1, large_partial, false));
   require(large_partial_write &&
               large_partial_write.value().bytes == large_partial.size(),
-          "large SSD partial overwrite failed");
-  require(strata_ensure_count.load(std::memory_order_acquire) ==
-              strata_before_large,
-          "large SSD partial overwrite allocated STRATA metadata");
-  std::vector<std::byte> large_partial_readback(large_partial.size());
-  auto large_partial_read = run(
-      *runtime, core->read(kInode, 1, large_partial_readback));
-  require(large_partial_read && large_partial_readback == large_partial,
-          "large SSD partial overwrite readback differed");
+          "64 KiB SSD boundary overwrite failed");
+  require(strata_ensure_count.load(std::memory_order_acquire) == 2,
+          "64 KiB SSD boundary overwrite did not ensure both endpoints");
+  require(device_read_count.load(std::memory_order_acquire) == 0,
+          "64 KiB SSD boundary overwrite retained a boundary read");
+  require(device_write_bytes.load(std::memory_order_acquire) == 61440,
+          "64 KiB SSD boundary overwrite wrote the wrong device byte count");
+  require(transaction_create_count.load(std::memory_order_acquire) == 1 &&
+              transaction_commit_count.load(std::memory_order_acquire) == 1 &&
+              transaction_abort_count.load(std::memory_order_acquire) == 0,
+          "64 KiB SSD boundary overwrite used the wrong transaction path");
+  require(allocated_strata_pages() == 9 &&
+              file_state.blocks[0].type == ORCHFS_CORE_STRATA_BLOCK &&
+              file_state.blocks[1].type == ORCHFS_CORE_SSD_BLOCK &&
+              file_state.blocks[2].type == ORCHFS_CORE_STRATA_BLOCK,
+          "64 KiB SSD boundary overwrite produced the wrong mappings");
+  std::copy(large_partial.begin(), large_partial.end(),
+            large_expected.begin() + 1);
+  require(read_file(*runtime, core, file_size) == large_expected,
+          "64 KiB SSD boundary overwrite changed protected bytes");
+
+  reset_ssd(file_size);
+  std::vector<std::byte> head_source(
+      2 * kBlockSize - 1, std::byte{0x25});
+  auto head_write = run(
+      *runtime, core->write(kInode, 1, head_source, false));
+  require(head_write &&
+              strata_ensure_count.load(std::memory_order_acquire) == 1 &&
+              device_read_count.load(std::memory_order_acquire) == 0 &&
+              file_state.blocks[0].type == ORCHFS_CORE_STRATA_BLOCK &&
+              file_state.blocks[1].type == ORCHFS_CORE_SSD_BLOCK,
+          "head-only overwrite converted the wrong SSD blocks");
+
+  reset_ssd(file_size);
+  std::vector<std::byte> tail_source(
+      kBlockSize + 1, std::byte{0x37});
+  auto tail_write = run(
+      *runtime, core->write(kInode, 0, tail_source, false));
+  require(tail_write &&
+              strata_ensure_count.load(std::memory_order_acquire) == 1 &&
+              device_read_count.load(std::memory_order_acquire) == 0 &&
+              file_state.blocks[0].type == ORCHFS_CORE_SSD_BLOCK &&
+              file_state.blocks[1].type == ORCHFS_CORE_STRATA_BLOCK,
+          "tail-only overwrite converted the wrong SSD blocks");
 
   constexpr std::size_t pipelined_file_size = 16 * kBlockSize;
   reset_ssd(pipelined_file_size);
@@ -713,14 +855,58 @@ int main() {
       *runtime, core->write(kInode, 1, pipelined_source, false));
   require(pipelined_write &&
               pipelined_write.value().bytes == pipelined_source.size(),
-          "pipelined SSD partial overwrite failed");
-  require(device_flush_count.load(std::memory_order_acquire) == 1,
-          "pipelined SSD partial overwrite was not covered by one flush");
+          "multi-block SSD boundary overwrite failed");
+  require(strata_ensure_count.load(std::memory_order_acquire) == 2 &&
+              device_read_count.load(std::memory_order_acquire) == 0 &&
+              device_write_bytes.load(std::memory_order_acquire) ==
+                  7 * kPageSize + 9 * kBlockSize &&
+              device_flush_count.load(std::memory_order_acquire) == 1 &&
+              file_state.blocks[0].type == ORCHFS_CORE_STRATA_BLOCK &&
+              file_state.blocks[10].type == ORCHFS_CORE_STRATA_BLOCK,
+          "multi-block overwrite did not isolate and flush its boundaries");
+  for (std::size_t block = 1; block < 10; ++block) {
+    require(file_state.blocks[block].type == ORCHFS_CORE_SSD_BLOCK,
+            "multi-block overwrite converted an aligned interior block");
+  }
+  require(last_device_write_sequence.load(std::memory_order_acquire) <
+                  last_flush_sequence.load(std::memory_order_acquire) &&
+              last_flush_sequence.load(std::memory_order_acquire) <
+                  last_persist_sequence.load(std::memory_order_acquire) &&
+              last_persist_sequence.load(std::memory_order_acquire) <
+                  last_commit_sequence.load(std::memory_order_acquire),
+          "write, flush, persist, and commit ordering changed");
   std::copy(pipelined_source.begin(), pipelined_source.end(),
             pipelined_expected.begin() + 1);
   require(read_file(*runtime, core, pipelined_file_size) ==
               pipelined_expected,
-          "pipelined SSD partial overwrite changed protected bytes");
+          "multi-block SSD boundary overwrite changed protected bytes");
+
+  reset_ssd(file_size);
+  device_durability.store(ORCHFS_DEVICE_DURABILITY_FLUSH,
+                          std::memory_order_release);
+  std::vector<std::byte> overlay_source(
+      kBlockSize + 1, std::byte{0x4b});
+  auto overlay_write = run(
+      *runtime,
+      core->write(kInode, kBlockSize / 2, overlay_source, false));
+  require(overlay_write &&
+              strata_ensure_count.load(std::memory_order_acquire) == 2 &&
+              device_write_count.load(std::memory_order_acquire) == 0 &&
+              device_flush_count.load(std::memory_order_acquire) == 0 &&
+              allocated_strata_pages() == 9,
+          "pure STRATA overlay issued device I/O or allocated wrong pages");
+  const auto plateau_pages = allocated_strata_pages();
+  reset_path_observation();
+  for (std::size_t repeat = 0; repeat < 3; ++repeat) {
+    auto repeated = run(
+        *runtime,
+        core->write(kInode, kBlockSize / 2, overlay_source, false));
+    require(static_cast<bool>(repeated),
+            "repeated STRATA overlay write failed");
+  }
+  require(allocated_strata_pages() == plateau_pages &&
+              strata_ensure_count.load(std::memory_order_acquire) == 6,
+          "repeated STRATA writes did not plateau page allocation");
 
   for (const std::size_t length : {std::size_t{1024}, kPageSize}) {
     constexpr std::size_t exact_offset = 2854777;
@@ -753,6 +939,11 @@ int main() {
               strata_ensure_count.load(std::memory_order_acquire) == 2 &&
               file_state.blocks.front().nvm[2] >= 0,
           "existing STRATA block did not allocate a newly touched page");
+  const auto existing_strata_readback = read_file(*runtime, core, kBlockSize);
+  require(existing_strata_readback[1] == first_strata_byte.front() &&
+              existing_strata_readback[2 * kPageSize + 7] ==
+                  later_strata_byte.front(),
+          "existing STRATA overlay lost old or newly allocated page data");
 
   reset_ssd(kBlockSize);
   std::vector<std::byte> five_pages(5 * kPageSize, std::byte{0x45});
@@ -778,6 +969,46 @@ int main() {
               std::equal(six_pages.begin(), six_pages.end(),
                          device.begin() + kPageSize),
           "six complete STRATA pages did not use the SSD threshold");
+
+  reset_ssd(pipelined_file_size);
+  for (std::size_t segment = 0; segment < 12; ++segment) {
+    std::array<std::byte, 1> byte{
+        static_cast<std::byte>(0x70 + segment)};
+    auto segment_write = run(
+        *runtime, core->write(kInode, 1, byte, false));
+    require(static_cast<bool>(segment_write),
+            "STRATA saturation setup write failed");
+  }
+  std::int16_t segment_count{};
+  std::memcpy(&segment_count,
+              pmem.data() + file_state.blocks[0].metadata[0],
+              sizeof(segment_count));
+  require(segment_count == 12,
+          "STRATA saturation setup did not fill the segment table");
+  reset_path_observation();
+  device_durability.store(ORCHFS_DEVICE_DURABILITY_FLUSH,
+                          std::memory_order_release);
+  std::vector<std::byte> saturated_source(
+      10 * kBlockSize + 1, std::byte{0x7e});
+  auto saturated_write = run(
+      *runtime, core->write(kInode, 1, saturated_source, false));
+  require(saturated_write &&
+              strata_ensure_count.load(std::memory_order_acquire) == 2 &&
+              device_read_count.load(std::memory_order_acquire) == 1 &&
+              device_write_bytes.load(std::memory_order_acquire) ==
+                  10 * kBlockSize &&
+              device_flush_count.load(std::memory_order_acquire) == 1,
+          "saturated STRATA page did not retain the MergePage pipeline");
+  std::memcpy(&segment_count,
+              pmem.data() + file_state.blocks[0].metadata[0],
+              sizeof(segment_count));
+  require(segment_count == 1,
+          "MergePage did not reset the saturated segment table");
+  std::vector<std::byte> saturated_readback(saturated_source.size());
+  auto saturated_read = run(
+      *runtime, core->read(kInode, 1, saturated_readback));
+  require(saturated_read && saturated_readback == saturated_source,
+          "saturated STRATA MergePage readback differed");
 
   reset_virtual(16);
   std::array<std::byte, 3> beyond{std::byte{'x'}, std::byte{'y'},
@@ -856,6 +1087,78 @@ int main() {
           "ENOSPC did not roll back the reservation");
   fail_allocation.store(false, std::memory_order_release);
 
+  auto boundaries_rolled_back = [] {
+    return allocated_strata_pages() == 0 &&
+        file_state.blocks[0].type == ORCHFS_CORE_SSD_BLOCK &&
+        file_state.blocks[2].type == ORCHFS_CORE_SSD_BLOCK;
+  };
+
+  reset_ssd(file_size);
+  const auto before_ensure_failure = read_file(*runtime, core, file_size);
+  reset_path_observation();
+  strata_ensure_fail_ordinal.store(1, std::memory_order_release);
+  auto ensure_failure = run(
+      *runtime, core->write(kInode, 1, large_partial, false));
+  require(!ensure_failure && ensure_failure.error().value() == EIO &&
+              strata_ensure_count.load(std::memory_order_acquire) == 2 &&
+              transaction_abort_count.load(std::memory_order_acquire) == 1 &&
+              device_write_count.load(std::memory_order_acquire) == 0 &&
+              boundaries_rolled_back(),
+          "second ensure_strata failure did not roll back the first");
+  const auto queries_after_failure =
+      block_query_count.load(std::memory_order_acquire);
+  require(read_file(*runtime, core, file_size) == before_ensure_failure &&
+              block_query_count.load(std::memory_order_acquire) ==
+                  queries_after_failure,
+          "failed STRATA planning changed data or invalidated extent cache");
+
+  reset_ssd(file_size);
+  strata_ensure_leaves_ssd.store(true, std::memory_order_release);
+  auto invalid_conversion = run(
+      *runtime, core->write(kInode, 1, large_partial, false));
+  require(!invalid_conversion && invalid_conversion.error().value() == EIO &&
+              transaction_abort_count.load(std::memory_order_acquire) == 1 &&
+              device_read_count.load(std::memory_order_acquire) == 0 &&
+              device_write_count.load(std::memory_order_acquire) == 0 &&
+              boundaries_rolled_back(),
+          "partial SSD mapping survived ensure_strata without safe failure");
+
+  reset_ssd(file_size);
+  device_write_error.store(EIO, std::memory_order_release);
+  auto write_failure = run(
+      *runtime, core->write(kInode, 1, large_partial, false));
+  require(!write_failure && write_failure.error().value() == EIO &&
+              transaction_abort_count.load(std::memory_order_acquire) == 1 &&
+              transaction_commit_count.load(std::memory_order_acquire) == 0 &&
+              boundaries_rolled_back(),
+          "device write failure retained STRATA conversion");
+
+  reset_ssd(file_size);
+  device_durability.store(ORCHFS_DEVICE_DURABILITY_FLUSH,
+                          std::memory_order_release);
+  device_flush_error.store(EIO, std::memory_order_release);
+  auto flush_failure = run(
+      *runtime, core->write(kInode, 1, large_partial, false));
+  require(!flush_failure && flush_failure.error().value() == EIO &&
+              device_write_bytes.load(std::memory_order_acquire) == 61440 &&
+              device_flush_count.load(std::memory_order_acquire) == 0 &&
+              last_persist_sequence.load(std::memory_order_acquire) == 0 &&
+              transaction_abort_count.load(std::memory_order_acquire) == 1 &&
+              boundaries_rolled_back(),
+          "device flush failure retained STRATA conversion");
+
+  reset_ssd(file_size);
+  transaction_commit_error.store(EIO, std::memory_order_release);
+  auto commit_failure = run(
+      *runtime, core->write(kInode, 1, large_partial, false));
+  require(!commit_failure && commit_failure.error().value() == EIO &&
+              transaction_commit_count.load(std::memory_order_acquire) == 1 &&
+              transaction_abort_count.load(std::memory_order_acquire) == 1 &&
+              last_persist_sequence.load(std::memory_order_acquire) <
+                  last_commit_sequence.load(std::memory_order_acquire) &&
+              boundaries_rolled_back(),
+          "journal commit failure retained STRATA conversion");
+
   reset_ssd(kBlockSize);
   device_error.store(EIO, std::memory_order_release);
   auto failed_read = run(*runtime, core->read(kInode, 0, one));
@@ -876,14 +1179,41 @@ int main() {
   require(block_query_count.load(std::memory_order_acquire) ==
               queries_after_publish,
           "steady read traversed the mutable block index");
+  const auto reads_before_aligned =
+      device_read_count.load(std::memory_order_acquire);
   std::vector<std::byte> aligned_overwrite(2 * kBlockSize, std::byte{0x5a});
   auto overwritten = run(
       *runtime, core->write(kInode, 0, aligned_overwrite, false));
   require(overwritten && overwritten.value().bytes == aligned_overwrite.size(),
           "aligned extent-cache overwrite failed");
   require(block_query_count.load(std::memory_order_acquire) ==
-              queries_after_publish,
+                  queries_after_publish &&
+              device_read_count.load(std::memory_order_acquire) ==
+                  reads_before_aligned &&
+              strata_ensure_count.load(std::memory_order_acquire) == 0 &&
+              transaction_create_count.load(std::memory_order_acquire) == 0,
           "aligned overwrite traversed the mutable block index");
+
+  reset_virtual(4 * kBlockSize);
+  block_query_count.store(0, std::memory_order_release);
+  std::vector<std::byte> large_virtual_source(
+      2 * kBlockSize, std::byte{0x3a});
+  auto large_virtual_write = run(
+      *runtime,
+      core->write(kInode, 1, large_virtual_source, false));
+  require(large_virtual_write &&
+              block_query_count.load(std::memory_order_acquire) == 3 &&
+              strata_ensure_count.load(std::memory_order_acquire) == 0 &&
+              transaction_create_count.load(std::memory_order_acquire) == 0 &&
+              device_read_count.load(std::memory_order_acquire) == 0 &&
+              device_write_count.load(std::memory_order_acquire) == 0,
+          "large unaligned VIRTUAL overwrite left the stable fast path");
+  std::vector<std::byte> large_virtual_readback(large_virtual_source.size());
+  auto large_virtual_read = run(
+      *runtime, core->read(kInode, 1, large_virtual_readback));
+  require(large_virtual_read &&
+              large_virtual_readback == large_virtual_source,
+          "large unaligned VIRTUAL overwrite readback differed");
 
   reset_virtual(kBlockSize);
   block_query_count.store(0, std::memory_order_release);

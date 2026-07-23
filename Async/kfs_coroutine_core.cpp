@@ -132,14 +132,6 @@ struct MergePage {
   std::array<std::int16_t, kBufferMetadataEntries> metadata{};
 };
 
-struct DirectSsdMerge {
-  std::vector<std::byte> block;
-  std::uint64_t ssd_offset{};
-  std::size_t inside{};
-  const std::byte* source{};
-  std::size_t length{};
-};
-
 struct CachedExtent {
   std::uint64_t first_block{};
   std::uint64_t block_count{};
@@ -2323,7 +2315,6 @@ class KfsCoroutineCore::Impl {
     boost::container::small_vector<PmemWrite, 8> pmem_writes;
     boost::container::small_vector<MetadataWrite, 8> metadata_writes;
     boost::container::small_vector<MergePage, 1> merges;
-    boost::container::small_vector<DirectSsdMerge, 2> direct_ssd_merges;
     try {
       const auto block_count =
           static_cast<std::size_t>(last_block - first_block + 1);
@@ -2345,19 +2336,12 @@ class KfsCoroutineCore::Impl {
     // immutable extent vector after every metadata-changing overwrite is much
     // more expensive than querying the few blocks touched by the request.
     const bool cached_partial_overwrite = source.size() <= kBlockSize;
-    // For larger requests, partial SSD boundary blocks use the asynchronous
-    // device backend's LBA read-modify-write path.  This keeps the mapping
-    // unchanged and avoids allocating and journaling STRATA metadata merely
-    // for the head and tail of an otherwise device-sized overwrite.
-    const bool direct_ssd_partial_overwrite = source.size() > kBlockSize;
     bool stable_overwrite =
         transaction == nullptr && !allow_directory && !append &&
-        end <= current_size &&
-        (block_aligned_overwrite || cached_partial_overwrite ||
-         direct_ssd_partial_overwrite);
+        end <= current_size;
     if (stable_overwrite) {
       std::shared_ptr<const ExtentSnapshot> extent_snapshot;
-      if (!direct_ssd_partial_overwrite || block_aligned_overwrite) {
+      if (block_aligned_overwrite || cached_partial_overwrite) {
         ORCHFS_TRY(cached, extents_for(inode, snapshot));
         extent_snapshot = std::move(cached);
       }
@@ -2375,11 +2359,11 @@ class KfsCoroutineCore::Impl {
             : orchfs_core_query_block(
                   inode, static_cast<std::int64_t>(first_block + index),
                   &blocks[index]) == 0;
-        if (!mapped ||
-            (blocks[index].type != ORCHFS_CORE_VIRTUAL_BLOCK &&
-             (blocks[index].type != ORCHFS_CORE_SSD_BLOCK ||
-              ((inside != 0 || chunk != kBlockSize) &&
-               !direct_ssd_partial_overwrite)))) {
+        const bool stable_mapping = mapped &&
+            (blocks[index].type == ORCHFS_CORE_VIRTUAL_BLOCK ||
+             (blocks[index].type == ORCHFS_CORE_SSD_BLOCK && inside == 0 &&
+              chunk == kBlockSize));
+        if (!stable_mapping) {
           stable_overwrite = false;
           break;
         }
@@ -2419,8 +2403,10 @@ class KfsCoroutineCore::Impl {
 
       if ((block.type == ORCHFS_CORE_SSD_BLOCK ||
            block.type == ORCHFS_CORE_STRATA_BLOCK) &&
-          (inside != 0 || chunk != kBlockSize) &&
-          !(stable_overwrite && block.type == ORCHFS_CORE_SSD_BLOCK)) {
+          (inside != 0 || chunk != kBlockSize)) {
+        if (transaction == nullptr) {
+          co_return errno_failure<WriteResult>(EIO);
+        }
         repro_trace::Span strata_trace(
             ORCHFS_TRACE_CORE_ENSURE_STRATA, 0, chunk, 1);
         error = transaction->invoke([&] {
@@ -2436,36 +2422,16 @@ class KfsCoroutineCore::Impl {
       }
 
       if (block.type == ORCHFS_CORE_SSD_BLOCK) {
-        if (block.ssd_device_offset < 0 ||
-            static_cast<std::uint64_t>(block.ssd_device_offset) >
-                std::numeric_limits<std::uint64_t>::max() - inside) {
+        if (inside != 0 || chunk != kBlockSize ||
+            block.ssd_device_offset < 0) {
           co_return errno_failure<WriteResult>(EIO);
         }
         const auto ssd_offset =
             static_cast<std::uint64_t>(block.ssd_device_offset);
-        if (inside == 0 && chunk == kBlockSize) {
-          writes.push_back(BlockWrite{
-              .offset = ssd_offset,
-              .source = std::span<const std::byte>(input, chunk),
-          });
-        } else {
-          try {
-            direct_ssd_merges.push_back(DirectSsdMerge{
-                .block = std::vector<std::byte>(kBlockSize),
-                .ssd_offset = ssd_offset,
-                .inside = inside,
-                .source = input,
-                .length = chunk,
-            });
-          } catch (const std::bad_alloc&) {
-            co_return errno_failure<WriteResult>(ENOMEM);
-          }
-          auto& merge = direct_ssd_merges.back();
-          merge_reads.push_back(BlockRead{
-              .offset = merge.ssd_offset,
-              .destination = merge.block,
-          });
-        }
+        writes.push_back(BlockWrite{
+            .offset = ssd_offset,
+            .source = std::span<const std::byte>(input, chunk),
+        });
       } else if (block.type == ORCHFS_CORE_VIRTUAL_BLOCK) {
         std::size_t page_consumed = 0;
         while (page_consumed < chunk) {
@@ -2641,14 +2607,6 @@ class KfsCoroutineCore::Impl {
         writes.push_back(BlockWrite{
             .offset = static_cast<std::uint64_t>(merge.ssd_offset),
             .source = merge.page,
-        });
-      }
-      for (auto& merge : direct_ssd_merges) {
-        std::memcpy(merge.block.data() + merge.inside, merge.source,
-                    merge.length);
-        writes.push_back(BlockWrite{
-            .offset = merge.ssd_offset,
-            .source = merge.block,
         });
       }
     }
