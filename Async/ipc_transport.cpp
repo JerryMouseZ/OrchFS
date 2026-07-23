@@ -445,7 +445,7 @@ void initialize_ring(void* memory, std::uint32_t capacity) noexcept {
     header->protocol_version = kIpcProtocolVersion;
     header->capacity = capacity;
     header->slot_size = sizeof(SharedRingSlot);
-    header->waiter.store(0, std::memory_order_relaxed);
+    header->waiter.value.store(0, std::memory_order_relaxed);
     header->producer.value.store(0, std::memory_order_relaxed);
     header->consumer.value.store(0, std::memory_order_relaxed);
 
@@ -590,7 +590,8 @@ void initialize_ring(void* memory, std::uint32_t capacity) noexcept {
         lanes.push_back({RingView(submission), RingView(completion),
                          lane_base + lane->submission_data_offset,
                          lane_base + lane->completion_data_offset,
-                         &submission->waiter, &completion->waiter});
+                         &submission->waiter.value,
+                         &completion->waiter.value});
     }
     return {};
 }

@@ -2,6 +2,7 @@
 
 #include <array>
 #include <atomic>
+#include <barrier>
 #include <cassert>
 #include <cerrno>
 #include <chrono>
@@ -76,6 +77,101 @@ void wait_for_completion(ClientTransport& transport, std::uint32_t lane) {
     error = transport.drain_completion_notifications(lane, notifications);
     assert(!error);
     assert(notifications != 0);
+}
+
+IpcDescriptor receive_submission_eventually(ServerTransport& transport,
+                                             std::uint32_t lane) {
+    for (;;) {
+        IpcDescriptor descriptor{};
+        std::size_t payload_size = 0;
+        auto error = transport.try_receive_submission(
+            lane, descriptor, {}, payload_size);
+        if (!error) {
+            assert(payload_size == 0);
+            return descriptor;
+        }
+        assert(error == make_error_code(TransportErrc::would_block));
+        wait_for_submission(transport, lane);
+    }
+}
+
+IpcDescriptor receive_completion_eventually(ClientTransport& transport,
+                                             std::uint32_t lane) {
+    for (;;) {
+        IpcDescriptor descriptor{};
+        std::size_t payload_size = 0;
+        auto error = transport.try_receive_completion(
+            lane, descriptor, {}, payload_size);
+        if (!error) {
+            assert(payload_size == 0);
+            return descriptor;
+        }
+        assert(error == make_error_code(TransportErrc::would_block));
+        wait_for_completion(transport, lane);
+    }
+}
+
+void yield_for_race(std::uint32_t iteration, bool even_iterations) {
+    if (((iteration & 1U) == 0) != even_iterations) {
+        return;
+    }
+    for (unsigned count = 0; count != 4; ++count) {
+        std::this_thread::yield();
+    }
+}
+
+void exercise_waiter_races() {
+    constexpr std::uint32_t iterations = 10000;
+    constexpr std::uint32_t lane = 0;
+    const std::string socket_path =
+        "/tmp/orchfs-async-ipc-waiter-race-" +
+        std::to_string(::getpid()) + ".sock";
+    ::unlink(socket_path.c_str());
+
+    std::error_code error;
+    auto listener = ControlServer::listen(
+        socket_path, TransportConfig{1, 2, 64}, error);
+    assert(listener && !error);
+    std::barrier submission_race(2);
+    std::barrier completion_race(2);
+
+    std::thread server([&] {
+        std::error_code server_error;
+        auto session = listener.accept(server_error);
+        assert(session && !server_error);
+        for (std::uint32_t iteration = 0; iteration != iterations;
+             ++iteration) {
+            submission_race.arrive_and_wait();
+            yield_for_race(iteration, true);
+            auto request = receive_submission_eventually(session, lane);
+            assert(request.opcode == Opcode::ping);
+
+            completion_race.arrive_and_wait();
+            yield_for_race(iteration, false);
+            request.status = 0;
+            server_error = session.try_complete(lane, request);
+            assert(!server_error);
+        }
+    });
+
+    auto client = ClientTransport::connect(
+        socket_path, TransportConfig{1, 2, 64}, error);
+    assert(client && !error);
+    for (std::uint32_t iteration = 0; iteration != iterations; ++iteration) {
+        IpcDescriptor request{};
+        request.opcode = Opcode::ping;
+        std::uint64_t request_id = 0;
+        submission_race.arrive_and_wait();
+        yield_for_race(iteration, false);
+        error = client.try_submit(lane, request, {}, &request_id);
+        assert(!error && request_id != 0);
+
+        completion_race.arrive_and_wait();
+        yield_for_race(iteration, true);
+        const auto completion = receive_completion_eventually(client, lane);
+        assert(completion.request_id == request_id && completion.status == 0);
+    }
+    server.join();
 }
 
 void assert_payload(std::span<const std::byte> actual,
@@ -403,6 +499,8 @@ int main() {
     // control-socket death detection rather than the shared closing state.
     assert(!child_session.peer_alive());
     child_session.mark_dead();
+
+    exercise_waiter_races();
 
     std::cout << "async IPC transport tests passed\n";
     return 0;

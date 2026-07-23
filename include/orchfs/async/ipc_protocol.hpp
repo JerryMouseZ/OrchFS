@@ -9,7 +9,7 @@
 namespace orchfs::async {
 
 inline constexpr std::uint32_t kIpcMagic = 0x4f524348U;  // "ORCH"
-inline constexpr std::uint32_t kIpcProtocolVersion = 2;
+inline constexpr std::uint32_t kIpcProtocolVersion = 3;
 inline constexpr std::uint32_t kIpcCacheLineSize = 64;
 // Linux limits one SCM_RIGHTS control message to 253 file descriptors. One
 // memfd plus two eventfds per lane leaves room for at most 126 lanes; keep a
@@ -138,22 +138,29 @@ static_assert(std::atomic<std::uint32_t>::is_always_lock_free,
               "shared IPC state requires lock-free 32-bit atomics");
 static_assert(sizeof(SharedRingCursor) == kIpcCacheLineSize);
 
+struct alignas(kIpcCacheLineSize) SharedRingWaiter {
+    std::atomic<std::uint32_t> value;
+    std::byte padding[kIpcCacheLineSize - sizeof(std::atomic<std::uint32_t>)];
+};
+
+static_assert(sizeof(SharedRingWaiter) == kIpcCacheLineSize);
+
 struct alignas(kIpcCacheLineSize) SharedRingHeader {
     std::uint32_t magic{0};
     std::uint32_t protocol_version{0};
     std::uint32_t capacity{0};
     std::uint32_t slot_size{0};
-    // The producer reads this word after publishing. Keeping it in the ring's
-    // otherwise-read-only metadata line gives submissions and completions
-    // independent waiter cache lines without enlarging every lane.
-    std::atomic<std::uint32_t> waiter;
-    std::byte padding[kIpcCacheLineSize - 4U * sizeof(std::uint32_t) -
-                      sizeof(std::atomic<std::uint32_t>)];
+    std::byte padding[kIpcCacheLineSize - 4U * sizeof(std::uint32_t)];
     SharedRingCursor producer;
     SharedRingCursor consumer;
+    // Producers perform an RMW on every publication. Keep it away from the
+    // metadata and cursor lines that the busy-poll consumer reads.
+    SharedRingWaiter waiter;
 };
 
-static_assert(sizeof(SharedRingHeader) == 3U * kIpcCacheLineSize);
+static_assert(sizeof(SharedRingHeader) == 4U * kIpcCacheLineSize);
+static_assert(offsetof(SharedRingHeader, waiter) ==
+              3U * kIpcCacheLineSize);
 
 struct alignas(kIpcCacheLineSize) SharedRingSlot {
     // For absolute ring position P, a producer owns this slot when generation
