@@ -256,6 +256,7 @@ struct HandleState {
   NodeType type{NodeType::unknown};
   std::uint64_t offset{};
   std::uint64_t directory_cursor{kNotDirectoryCursor};
+  bool directory_stream{false};
   std::atomic<int> open_flags{O_RDONLY};
   std::atomic<bool> closing{false};
   std::atomic<std::size_t> active_writes{0};
@@ -263,7 +264,7 @@ struct HandleState {
   RangeArbiter offset_gate;
 
   [[nodiscard]] bool is_directory_cursor() const noexcept {
-    return directory_cursor != kNotDirectoryCursor;
+    return directory_stream;
   }
 
   [[nodiscard]] bool acquire_write() noexcept {
@@ -524,13 +525,15 @@ class ServerSession final : public std::enable_shared_from_this<ServerSession> {
         incoming.descriptor.opcode == Opcode::open_directory_handle ||
         incoming.descriptor.opcode == Opcode::close ||
         incoming.descriptor.opcode == Opcode::close_directory;
-    if (handle && !worker_zero_operation) {
+    const bool requester_worker_operation =
+        incoming.descriptor.opcode == Opcode::read_directory_batch;
+    if (handle && !worker_zero_operation && !requester_worker_operation) {
       owner = runtime_->owner_for(static_cast<std::uint64_t>(handle->inode));
     } else if (incoming.descriptor.opcode == Opcode::raw_device_read ||
                incoming.descriptor.opcode == Opcode::raw_device_write) {
       owner = runtime_->owner_for(parsed.request.offset / (32U * 1024U));
     }
-    if (Runtime::current_worker() != owner) {
+    if (!requester_worker_operation && Runtime::current_worker() != owner) {
       auto scheduled = co_await runtime_->schedule_on(owner);
       if (!scheduled) {
         fail(completion, scheduled.error().value());
@@ -640,6 +643,52 @@ class ServerSession final : public std::enable_shared_from_this<ServerSession> {
     return detail::errno_error(error.value()).value();
   }
 
+  static void complete_directory_read(
+      Completion& completion, HandleState& handle,
+      std::vector<DirectoryRecord>& entries,
+      const DirectoryReadResult& read) {
+    if (read.count > entries.size()) {
+      fail(completion, EIO);
+      return;
+    }
+    entries.resize(read.count);
+    try {
+      completion.payload.resize(entries.size() * sizeof(RpcDirEntry));
+      auto* output = reinterpret_cast<RpcDirEntry*>(completion.payload.data());
+      for (std::size_t index = 0; index < entries.size(); ++index) {
+        if (entries[index].name_length == 0 ||
+            entries[index].name_length > entries[index].name.size() ||
+            entries[index].name_length > kRpcNameCapacity) {
+          fail(completion, ENAMETOOLONG);
+          return;
+        }
+        if (std::memchr(entries[index].name.data(), '\0',
+                        entries[index].name_length) != nullptr) {
+          fail(completion, EIO);
+          return;
+        }
+        RpcDirEntry wire{};
+        wire.inode = entries[index].inode;
+        wire.offset = entries[index].offset;
+        wire.record_length = sizeof(RpcDirEntry);
+        wire.type = entries[index].type;
+        wire.name_length =
+            static_cast<std::uint8_t>(entries[index].name_length);
+        std::memcpy(wire.name.data(), entries[index].name.data(),
+                    entries[index].name_length);
+        output[index] = wire;
+      }
+    } catch (const std::bad_alloc&) {
+      fail(completion, ENOMEM);
+      return;
+    }
+    handle.directory_cursor = read.next_cursor;
+    completion.descriptor.result_length = entries.size();
+    if (entries.empty()) {
+      completion.descriptor.flags |= DescriptorFlag::end_of_stream;
+    }
+  }
+
   Runtime::ScheduleOnAwaiter schedule_handle_owner(
       const HandleState& handle) noexcept {
     // schedule_on also marks a frame that is already on this worker as owned.
@@ -700,6 +749,7 @@ class ServerSession final : public std::enable_shared_from_this<ServerSession> {
     state->inode = node.inode;
     state->type = node.type;
     state->open_flags.store(flags, std::memory_order_relaxed);
+    state->directory_stream = directory_cursor;
     state->directory_cursor = directory_cursor ? kDirectoryCursorInitial
                                                : kNotDirectoryCursor;
     const RemoteHandle id =
@@ -1284,11 +1334,25 @@ class ServerSession final : public std::enable_shared_from_this<ServerSession> {
       fail(completion, EMSGSIZE);
       co_return completion;
     }
-    auto scheduled = co_await schedule_handle_owner(*handle);
-    if (!scheduled) {
-      fail(completion, error_number(scheduled.error()));
+
+    std::vector<DirectoryRecord> entries;
+    try {
+      entries.resize(static_cast<std::size_t>(parsed.request.length));
+    } catch (const std::bad_alloc&) {
+      fail(completion, ENOMEM);
       co_return completion;
     }
+
+    // A contended RangeArbiter must resume this first attempt on the lane that
+    // received the request, not on the worker that last released either gate.
+    const std::size_t requester_worker = Runtime::current_worker();
+    auto retained = co_await runtime_->schedule_on(requester_worker);
+    if (!retained) {
+      fail(completion, error_number(retained.error()));
+      co_return completion;
+    }
+
+    bool cache_miss = false;
     auto life_result = co_await handle->lifecycle_gate.acquire(
         0, kWholeHandleRange, RangeMode::read);
     if (!life_result) {
@@ -1296,72 +1360,77 @@ class ServerSession final : public std::enable_shared_from_this<ServerSession> {
       co_return completion;
     }
     auto life = std::move(life_result).value();
-    auto cursor_result = co_await handle->offset_gate.acquire(
-        0, kWholeHandleRange, RangeMode::write);
-    if (!cursor_result) {
-      fail(completion, error_number(cursor_result.error()));
+    if (handle->closing.load(std::memory_order_acquire)) {
+      fail(completion, EBADF);
     } else {
-      auto cursor_permit = std::move(cursor_result).value();
-      std::vector<DirectoryRecord> entries;
-      try {
-        entries.resize(static_cast<std::size_t>(parsed.request.length));
-      } catch (const std::bad_alloc&) {
-        fail(completion, ENOMEM);
+      auto cursor_result = co_await handle->offset_gate.acquire(
+          0, kWholeHandleRange, RangeMode::write);
+      if (!cursor_result) {
+        fail(completion, error_number(cursor_result.error()));
+      } else {
+        auto cursor_permit = std::move(cursor_result).value();
+        auto cached = co_await filesystem_->try_read_directory_cached(
+            handle->inode, handle->directory_cursor, entries);
+        if (!cached) {
+          fail(completion, error_number(cached.error()));
+        } else if (!cached.value()) {
+          cache_miss = true;
+        } else {
+          complete_directory_read(
+              completion, *handle, entries, *cached.value());
+        }
+        auto released = co_await cursor_permit.release();
+        if (!released && completion.descriptor.status == 0) {
+          fail(completion, error_number(released.error()));
+        }
       }
-      if (completion.descriptor.status == 0) {
+    }
+    auto life_released = co_await life.release();
+    if (!life_released && completion.descriptor.status == 0) {
+      fail(completion, error_number(life_released.error()));
+    }
+    if (completion.descriptor.status != 0 || !cache_miss) {
+      co_return completion;
+    }
+
+    // The optional cached attempt retained no directory range, and both
+    // handle gates are now unpinned. Only the cold fallback may move to the
+    // inode owner and perform device I/O.
+    auto scheduled = co_await schedule_handle_owner(*handle);
+    if (!scheduled) {
+      fail(completion, error_number(scheduled.error()));
+      co_return completion;
+    }
+    life_result = co_await handle->lifecycle_gate.acquire(
+        0, kWholeHandleRange, RangeMode::read);
+    if (!life_result) {
+      fail(completion, error_number(life_result.error()));
+      co_return completion;
+    }
+    life = std::move(life_result).value();
+    if (handle->closing.load(std::memory_order_acquire)) {
+      fail(completion, EBADF);
+    } else {
+      auto cursor_result = co_await handle->offset_gate.acquire(
+          0, kWholeHandleRange, RangeMode::write);
+      if (!cursor_result) {
+        fail(completion, error_number(cursor_result.error()));
+      } else {
+        auto cursor_permit = std::move(cursor_result).value();
         auto read = co_await filesystem_->read_directory(
             handle->inode, handle->directory_cursor, entries);
         if (!read) {
           fail(completion, error_number(read.error()));
-        } else if (read.value().count > entries.size()) {
-          fail(completion, EIO);
         } else {
-          entries.resize(read.value().count);
-          try {
-            completion.payload.resize(entries.size() * sizeof(RpcDirEntry));
-            auto* output = reinterpret_cast<RpcDirEntry*>(
-                completion.payload.data());
-            for (std::size_t index = 0; index < entries.size(); ++index) {
-              if (entries[index].name_length == 0 ||
-                  entries[index].name_length > entries[index].name.size() ||
-                  entries[index].name_length > kRpcNameCapacity) {
-                fail(completion, ENAMETOOLONG);
-                break;
-              }
-              if (std::memchr(entries[index].name.data(), '\0',
-                              entries[index].name_length) != nullptr) {
-                fail(completion, EIO);
-                break;
-              }
-              RpcDirEntry wire{};
-              wire.inode = entries[index].inode;
-              wire.offset = entries[index].offset;
-              wire.record_length = sizeof(RpcDirEntry);
-              wire.type = entries[index].type;
-              wire.name_length = static_cast<std::uint8_t>(
-                  entries[index].name_length);
-              std::memcpy(wire.name.data(), entries[index].name.data(),
-                          entries[index].name_length);
-              output[index] = wire;
-            }
-          } catch (const std::bad_alloc&) {
-            fail(completion, ENOMEM);
-          }
-          if (completion.descriptor.status == 0) {
-            handle->directory_cursor = read.value().next_cursor;
-            completion.descriptor.result_length = entries.size();
-            if (entries.empty()) {
-              completion.descriptor.flags |= DescriptorFlag::end_of_stream;
-            }
-          }
+          complete_directory_read(completion, *handle, entries, read.value());
+        }
+        auto released = co_await cursor_permit.release();
+        if (!released && completion.descriptor.status == 0) {
+          fail(completion, error_number(released.error()));
         }
       }
-      auto released = co_await cursor_permit.release();
-      if (!released && completion.descriptor.status == 0) {
-        fail(completion, error_number(released.error()));
-      }
     }
-    auto life_released = co_await life.release();
+    life_released = co_await life.release();
     if (!life_released && completion.descriptor.status == 0) {
       fail(completion, error_number(life_released.error()));
     }

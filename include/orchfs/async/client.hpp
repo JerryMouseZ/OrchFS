@@ -134,6 +134,8 @@ class Directory {
   ~Directory();
 
   Task<Result<std::size_t>> next_batch(std::span<DirEntry> entries);
+  // Blocking compatibility seam for external POSIX readdir callers.
+  Result<std::size_t> next_batch_blocking(std::span<DirEntry> entries);
   Task<Result<void>> close();
 
   [[nodiscard]] bool valid() const noexcept;

@@ -82,6 +82,11 @@ std::size_t NamespaceCoordinator::shard_index(InodeNumber inode) noexcept {
          (kShardCount - 1U);
 }
 
+void NamespaceCoordinator::bump_directory_generation(
+    DentryShard& shard) noexcept {
+  shard.generation.fetch_add(1, std::memory_order_release);
+}
+
 Result<std::shared_ptr<RangeArbiter>> NamespaceCoordinator::range_for(
     std::array<RangeShard, kShardCount>& shards, InodeNumber inode,
     bool bind_inode_owner) {
@@ -259,6 +264,7 @@ bool NamespaceCoordinator::cache_dentry(
   }
   auto& shard = dentries_[shard_index(parent)];
   std::lock_guard lock(shard.mutex);
+  bump_directory_generation(shard);
   if (name.empty() || name.size() > kDirectoryRecordNameCapacity ||
       name.find('\0') != std::string_view::npos ||
       !valid_dentry_offset(dentry.offset, byte_size)) {
@@ -316,6 +322,7 @@ bool NamespaceCoordinator::directory_complete(
   if (found->second.byte_size == byte_size) {
     return true;
   }
+  bump_directory_generation(shard);
   found->second.names.clear();
   found->second.byte_size = 0;
   found->second.complete = false;
@@ -331,6 +338,7 @@ void NamespaceCoordinator::erase_dentry(
   }
   auto& shard = dentries_[shard_index(parent)];
   std::lock_guard lock(shard.mutex);
+  bump_directory_generation(shard);
   if (!valid_directory_byte_size(byte_size)) {
     shard.directories.erase(parent);
     return;
@@ -362,6 +370,7 @@ void NamespaceCoordinator::erase_directory(InodeNumber directory) noexcept {
   }
   auto& shard = dentries_[shard_index(directory)];
   std::lock_guard lock(shard.mutex);
+  bump_directory_generation(shard);
   shard.directories.erase(directory);
 }
 
@@ -372,6 +381,7 @@ void NamespaceCoordinator::invalidate_directory(
   }
   auto& shard = dentries_[shard_index(directory)];
   std::lock_guard lock(shard.mutex);
+  bump_directory_generation(shard);
   shard.directories.erase(directory);
 }
 
@@ -382,6 +392,7 @@ void NamespaceCoordinator::mark_directory_complete(
   }
   auto& shard = dentries_[shard_index(directory)];
   std::lock_guard lock(shard.mutex);
+  bump_directory_generation(shard);
   if (!valid_directory_byte_size(byte_size)) {
     shard.directories.erase(directory);
     return;
@@ -405,24 +416,16 @@ void NamespaceCoordinator::mark_directory_complete(
 }
 
 Result<std::shared_ptr<const NamespaceCoordinator::DirectorySnapshot>>
-NamespaceCoordinator::directory_snapshot(
-    InodeNumber directory, std::uint64_t byte_size) noexcept {
-  if (directory < 0 || !valid_directory_byte_size(byte_size)) {
-    return errno_failure<std::shared_ptr<const DirectorySnapshot>>(EINVAL);
-  }
-  auto& shard = dentries_[shard_index(directory)];
-  std::lock_guard lock(shard.mutex);
-  const auto found = shard.directories.find(directory);
-  if (found == shard.directories.end() || !found->second.complete) {
-    return errno_failure<std::shared_ptr<const DirectorySnapshot>>(ENOENT);
-  }
-  auto& index = found->second;
-  if (index.byte_size != byte_size) {
+NamespaceCoordinator::directory_snapshot_locked(
+    DirectoryIndex& index, DentryShard& shard) noexcept {
+  const std::uint64_t byte_size = index.byte_size;
+  if (!index.complete || !valid_directory_byte_size(byte_size)) {
+    bump_directory_generation(shard);
     index.names.clear();
     index.byte_size = 0;
     index.complete = false;
     index.snapshot.reset();
-    return errno_failure<std::shared_ptr<const DirectorySnapshot>>(ENOENT);
+    return errno_failure<std::shared_ptr<const DirectorySnapshot>>(EIO);
   }
   if (index.snapshot != nullptr) {
     return Result<std::shared_ptr<const DirectorySnapshot>>::success(
@@ -436,9 +439,11 @@ NamespaceCoordinator::directory_snapshot(
       if (name.empty() || name.size() > kDirectoryRecordNameCapacity ||
           name.find('\0') != std::string::npos ||
           !valid_dentry_offset(dentry.offset, byte_size)) {
+        bump_directory_generation(shard);
         index.names.clear();
         index.byte_size = 0;
         index.complete = false;
+        index.snapshot.reset();
         return errno_failure<std::shared_ptr<const DirectorySnapshot>>(EIO);
       }
       SnapshotDentry entry{.dentry = dentry,
@@ -459,6 +464,7 @@ NamespaceCoordinator::directory_snapshot(
             [](const SnapshotDentry& left, const SnapshotDentry& right) {
               return left.dentry.offset == right.dentry.offset;
             }) != entries.end()) {
+      bump_directory_generation(shard);
       index.names.clear();
       index.byte_size = 0;
       index.complete = false;
@@ -467,16 +473,74 @@ NamespaceCoordinator::directory_snapshot(
     }
     auto built = std::make_shared<DirectorySnapshot>(DirectorySnapshot{
         .byte_size = byte_size, .entries = std::move(entries)});
+    bump_directory_generation(shard);
     index.snapshot = built;
     return Result<std::shared_ptr<const DirectorySnapshot>>::success(
         std::move(built));
   } catch (const std::bad_alloc&) {
+    bump_directory_generation(shard);
     index.names.clear();
     index.byte_size = 0;
     index.complete = false;
     index.snapshot.reset();
     return errno_failure<std::shared_ptr<const DirectorySnapshot>>(ENOMEM);
   }
+}
+
+std::uint64_t NamespaceCoordinator::directory_generation(
+    InodeNumber directory) const noexcept {
+  if (directory < 0) {
+    return 0;
+  }
+  return dentries_[shard_index(directory)].generation.load(
+      std::memory_order_acquire);
+}
+
+Result<NamespaceCoordinator::VersionedDirectorySnapshot>
+NamespaceCoordinator::versioned_directory_snapshot(
+    InodeNumber directory) noexcept {
+  if (directory < 0) {
+    return errno_failure<VersionedDirectorySnapshot>(EINVAL);
+  }
+  auto& shard = dentries_[shard_index(directory)];
+  std::lock_guard lock(shard.mutex);
+  const auto found = shard.directories.find(directory);
+  if (found == shard.directories.end() || !found->second.complete) {
+    return errno_failure<VersionedDirectorySnapshot>(ENOENT);
+  }
+  auto snapshot = directory_snapshot_locked(found->second, shard);
+  if (!snapshot) {
+    return Result<VersionedDirectorySnapshot>::failure(snapshot.error());
+  }
+  return Result<VersionedDirectorySnapshot>::success(
+      VersionedDirectorySnapshot{
+          .generation = shard.generation.load(std::memory_order_relaxed),
+          .snapshot = std::move(snapshot).value(),
+      });
+}
+
+Result<std::shared_ptr<const NamespaceCoordinator::DirectorySnapshot>>
+NamespaceCoordinator::directory_snapshot(
+    InodeNumber directory, std::uint64_t byte_size) noexcept {
+  if (directory < 0 || !valid_directory_byte_size(byte_size)) {
+    return errno_failure<std::shared_ptr<const DirectorySnapshot>>(EINVAL);
+  }
+  auto& shard = dentries_[shard_index(directory)];
+  std::lock_guard lock(shard.mutex);
+  const auto found = shard.directories.find(directory);
+  if (found == shard.directories.end() || !found->second.complete) {
+    return errno_failure<std::shared_ptr<const DirectorySnapshot>>(ENOENT);
+  }
+  auto& index = found->second;
+  if (index.byte_size != byte_size) {
+    bump_directory_generation(shard);
+    index.names.clear();
+    index.byte_size = 0;
+    index.complete = false;
+    index.snapshot.reset();
+    return errno_failure<std::shared_ptr<const DirectorySnapshot>>(ENOENT);
+  }
+  return directory_snapshot_locked(index, shard);
 }
 
 Result<std::shared_ptr<const NamespaceCoordinator::DirectorySnapshot>>
@@ -492,6 +556,7 @@ NamespaceCoordinator::publish_directory(
         !valid_dentry_offset(entry.dentry.offset, byte_size)) {
       auto& shard = dentries_[shard_index(directory)];
       std::lock_guard lock(shard.mutex);
+      bump_directory_generation(shard);
       shard.directories.erase(directory);
       return errno_failure<std::shared_ptr<const DirectorySnapshot>>(EIO);
     }
@@ -512,6 +577,7 @@ NamespaceCoordinator::publish_directory(
               return left.dentry.offset == right.dentry.offset;
             }) != entries.end()) {
       std::lock_guard lock(shard.mutex);
+      bump_directory_generation(shard);
       shard.directories.erase(directory);
       return errno_failure<std::shared_ptr<const DirectorySnapshot>>(EIO);
     }
@@ -523,6 +589,7 @@ NamespaceCoordinator::publish_directory(
       (void)ignored;
       if (!inserted) {
         std::lock_guard lock(shard.mutex);
+        bump_directory_generation(shard);
         shard.directories.erase(directory);
         return errno_failure<std::shared_ptr<const DirectorySnapshot>>(EIO);
       }
@@ -534,12 +601,14 @@ NamespaceCoordinator::publish_directory(
     replacement.snapshot = built;
     {
       std::lock_guard lock(shard.mutex);
+      bump_directory_generation(shard);
       shard.directories.insert_or_assign(directory, std::move(replacement));
     }
     return Result<std::shared_ptr<const DirectorySnapshot>>::success(
         std::move(built));
   } catch (const std::bad_alloc&) {
     std::lock_guard lock(shard.mutex);
+    bump_directory_generation(shard);
     shard.directories.erase(directory);
     return errno_failure<std::shared_ptr<const DirectorySnapshot>>(ENOMEM);
   }

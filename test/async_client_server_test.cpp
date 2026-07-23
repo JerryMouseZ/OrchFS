@@ -28,6 +28,7 @@ extern "C" {
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -80,11 +81,31 @@ std::atomic<std::size_t> inode_owner_call_count{0};
 std::atomic<bool> inode_called_off_owner{false};
 std::atomic<std::size_t> synchronous_write_sync_count{0};
 std::atomic<std::size_t> data_synchronous_write_sync_count{0};
+enum class DirectoryCacheBehavior : int {
+  miss,
+  hit,
+  pause_first_then_hit,
+  pause_then_miss,
+};
+std::atomic<DirectoryCacheBehavior> directory_cache_behavior{
+    DirectoryCacheBehavior::miss};
+std::atomic<std::size_t> cached_directory_call_count{0};
+std::array<std::atomic<std::size_t>, 8> cached_directory_workers{};
+std::array<std::atomic<std::uint64_t>, 8> cached_directory_cursors{};
+std::atomic<bool> cached_directory_pause_entered{false};
+std::atomic<bool> cached_directory_pause_release{false};
+std::atomic<std::size_t> cold_directory_call_count{0};
+std::atomic<std::uint64_t> cold_directory_cursor{
+    std::numeric_limits<std::uint64_t>::max()};
+std::atomic<std::size_t> cold_directory_worker{
+    std::numeric_limits<std::size_t>::max()};
 std::mutex file_handle_mutex;
 std::unordered_map<int, std::string> file_handle_paths;
 std::unordered_set<int> close_failed_once;
 std::atomic<std::size_t> active_legacy_handles{0};
 std::atomic<bool> delayed_adapter_concurrency_once{false};
+std::atomic<bool> delayed_adapter_directory_shutdown_once{false};
+std::atomic<bool> delayed_direct_async_multiplex_once{false};
 
 // Opt-in integration benchmark. It measures the coroutine Runtime, shared-memory
 // RPC, server dispatch, and blocking-adapter path against /tmp; it is not an
@@ -151,6 +172,32 @@ void record_inode_owner_call(orchfs::async::InodeNumber inode) {
   }
 }
 
+void reset_directory_cache_observation(DirectoryCacheBehavior behavior) {
+  directory_cache_behavior.store(behavior, std::memory_order_release);
+  cached_directory_call_count.store(0, std::memory_order_release);
+  for (auto& worker : cached_directory_workers) {
+    worker.store(std::numeric_limits<std::size_t>::max(),
+                 std::memory_order_release);
+  }
+  for (auto& cursor : cached_directory_cursors) {
+    cursor.store(std::numeric_limits<std::uint64_t>::max(),
+                 std::memory_order_release);
+  }
+  cached_directory_pause_entered.store(false, std::memory_order_release);
+  cached_directory_pause_release.store(false, std::memory_order_release);
+  cold_directory_call_count.store(0, std::memory_order_release);
+  cold_directory_cursor.store(std::numeric_limits<std::uint64_t>::max(),
+                              std::memory_order_release);
+  cold_directory_worker.store(std::numeric_limits<std::size_t>::max(),
+                              std::memory_order_release);
+}
+
+struct DirectoryCachePauseRelease final {
+  ~DirectoryCachePauseRelease() {
+    cached_directory_pause_release.store(true, std::memory_order_release);
+  }
+};
+
 std::string host_path(const char* path) {
   std::string_view view(path == nullptr ? "" : path);
   while (!view.empty() && view.front() == '/') {
@@ -203,6 +250,29 @@ void delay_adapter_lifecycle_race(int fd) {
     return;
   }
 
+  const std::string marker_path = root_path + "/" + marker_name;
+  const int marker = ::open(marker_path.c_str(),
+                            O_CREAT | O_WRONLY | O_CLOEXEC, 0600);
+  if (marker >= 0) {
+    (void)::close(marker);
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+}
+
+void delay_adapter_directory_shutdown_race(std::string_view path) {
+  const char* marker_name = nullptr;
+  std::atomic<bool>* delayed_once = nullptr;
+  if (path == "/adapter-directory-shutdown-race") {
+    marker_name = ".adapter-directory-shutdown-race-active";
+    delayed_once = &delayed_adapter_directory_shutdown_once;
+  } else if (path == "/client-direct-async-multiplex") {
+    marker_name = ".client-direct-async-multiplex-active";
+    delayed_once = &delayed_direct_async_multiplex_once;
+  }
+  if (delayed_once == nullptr ||
+      delayed_once->exchange(true, std::memory_order_acq_rel)) {
+    return;
+  }
   const std::string marker_path = root_path + "/" + marker_name;
   const int marker = ::open(marker_path.c_str(),
                             O_CREAT | O_WRONLY | O_CLOEXEC, 0600);
@@ -577,61 +647,56 @@ class HostAsyncFilesystem final : public orchfs::async::AsyncFilesystem {
     });
   }
 
+  orchfs::async::Task<orchfs::async::Result<std::optional<
+      orchfs::async::DirectoryReadResult>>>
+  try_read_directory_cached(
+      orchfs::async::InodeNumber inode, std::uint64_t cursor,
+      std::span<orchfs::async::DirectoryRecord> entries) override {
+    const std::size_t call =
+        cached_directory_call_count.fetch_add(1, std::memory_order_acq_rel);
+    if (call < cached_directory_workers.size()) {
+      cached_directory_workers[call].store(
+          orchfs::async::Runtime::current_worker(), std::memory_order_release);
+      cached_directory_cursors[call].store(cursor, std::memory_order_release);
+    }
+    const auto behavior =
+        directory_cache_behavior.load(std::memory_order_acquire);
+    if (behavior == DirectoryCacheBehavior::pause_then_miss ||
+        (behavior == DirectoryCacheBehavior::pause_first_then_hit &&
+         call == 0)) {
+      cached_directory_pause_entered.store(true, std::memory_order_release);
+      while (!cached_directory_pause_release.load(std::memory_order_acquire)) {
+        auto yielded = co_await orchfs::async::Runtime::yield();
+        if (!yielded) {
+          co_return orchfs::async::Result<std::optional<
+              orchfs::async::DirectoryReadResult>>::failure(yielded.error());
+        }
+      }
+    }
+    if (behavior != DirectoryCacheBehavior::hit &&
+        behavior != DirectoryCacheBehavior::pause_first_then_hit) {
+      co_return orchfs::async::Result<std::optional<
+          orchfs::async::DirectoryReadResult>>::success(std::nullopt);
+    }
+    auto read = read_directory_impl(inode, cursor, entries);
+    if (!read) {
+      co_return orchfs::async::Result<std::optional<
+          orchfs::async::DirectoryReadResult>>::failure(read.error());
+    }
+    co_return orchfs::async::Result<std::optional<
+        orchfs::async::DirectoryReadResult>>::success(read.value());
+  }
+
   orchfs::async::Task<
       orchfs::async::Result<orchfs::async::DirectoryReadResult>>
   read_directory(orchfs::async::InodeNumber inode, std::uint64_t cursor,
                  std::span<orchfs::async::DirectoryRecord> entries) override {
     record_inode_owner_call(inode);
-    if (cursor < 512 || cursor % 256 != 0) {
-      co_return failure<orchfs::async::DirectoryReadResult>(EINVAL);
-    }
-    std::string path;
-    {
-      std::lock_guard lock(mutex_);
-      const auto found = paths_.find(inode);
-      if (found == paths_.end()) {
-        co_return failure<orchfs::async::DirectoryReadResult>(EBADF);
-      }
-      path = found->second;
-    }
-    DIR* directory = ::opendir(host_path(path.c_str()).c_str());
-    if (directory == nullptr) {
-      co_return failure<orchfs::async::DirectoryReadResult>(current_error(EIO));
-    }
-    const std::uint64_t skip = cursor / 256 - 2;
-    std::uint64_t logical = 0;
-    std::size_t count = 0;
-    while (dirent* entry = ::readdir(directory)) {
-      if (std::strcmp(entry->d_name, ".") == 0 ||
-          std::strcmp(entry->d_name, "..") == 0) {
-        continue;
-      }
-      if (logical++ < skip) {
-        continue;
-      }
-      if (count == entries.size()) {
-        break;
-      }
-      orchfs::async::DirectoryRecord record{
-          .inode = static_cast<std::uint64_t>(entry->d_ino),
-          .offset = static_cast<std::int64_t>(512 + logical * 256),
-          .name_length = static_cast<std::uint16_t>(
-              std::strlen(entry->d_name)),
-          .type = entry->d_type,
-      };
-      if (record.name_length > record.name.size()) {
-        (void)::closedir(directory);
-        co_return failure<orchfs::async::DirectoryReadResult>(ENAMETOOLONG);
-      }
-      std::memcpy(record.name.data(), entry->d_name, record.name_length);
-      entries[count++] = record;
-    }
-    (void)::closedir(directory);
-    co_return orchfs::async::Result<
-        orchfs::async::DirectoryReadResult>::success({
-        .count = count,
-        .next_cursor = 512 + logical * 256,
-    });
+    cold_directory_call_count.fetch_add(1, std::memory_order_acq_rel);
+    cold_directory_cursor.store(cursor, std::memory_order_release);
+    cold_directory_worker.store(orchfs::async::Runtime::current_worker(),
+                                std::memory_order_release);
+    co_return read_directory_impl(inode, cursor, entries);
   }
 
   orchfs::async::Task<orchfs::async::Result<void>> close_directory(
@@ -641,6 +706,64 @@ class HostAsyncFilesystem final : public orchfs::async::AsyncFilesystem {
   }
 
  private:
+  orchfs::async::Result<orchfs::async::DirectoryReadResult>
+  read_directory_impl(
+      orchfs::async::InodeNumber inode, std::uint64_t cursor,
+      std::span<orchfs::async::DirectoryRecord> entries) {
+    if (cursor < 512 || cursor % 256 != 0) {
+      return failure<orchfs::async::DirectoryReadResult>(EINVAL);
+    }
+    std::string path;
+    {
+      std::lock_guard lock(mutex_);
+      const auto found = paths_.find(inode);
+      if (found == paths_.end()) {
+        return failure<orchfs::async::DirectoryReadResult>(EBADF);
+      }
+      path = found->second;
+    }
+    delay_adapter_directory_shutdown_race(path);
+    DIR* directory = ::opendir(host_path(path.c_str()).c_str());
+    if (directory == nullptr) {
+      return failure<orchfs::async::DirectoryReadResult>(current_error(EIO));
+    }
+    const std::uint64_t skip = cursor / 256 - 2;
+    std::uint64_t logical = 0;
+    std::size_t count = 0;
+    while (dirent* entry = ::readdir(directory)) {
+      if (std::strcmp(entry->d_name, ".") == 0 ||
+          std::strcmp(entry->d_name, "..") == 0) {
+        continue;
+      }
+      if (logical < skip) {
+        ++logical;
+        continue;
+      }
+      if (count == entries.size()) {
+        break;
+      }
+      ++logical;
+      orchfs::async::DirectoryRecord record{
+          .inode = static_cast<std::uint64_t>(entry->d_ino),
+          .offset = static_cast<std::int64_t>(512 + logical * 256),
+          .name_length = static_cast<std::uint16_t>(
+              std::strlen(entry->d_name)),
+          .type = entry->d_type,
+      };
+      if (record.name_length > record.name.size()) {
+        (void)::closedir(directory);
+        return failure<orchfs::async::DirectoryReadResult>(ENAMETOOLONG);
+      }
+      std::memcpy(record.name.data(), entry->d_name, record.name_length);
+      entries[count++] = record;
+    }
+    (void)::closedir(directory);
+    return orchfs::async::Result<
+        orchfs::async::DirectoryReadResult>::success({
+        .count = count,
+        .next_cursor = 512 + logical * 256,
+    });
+  }
   template <typename T>
   static orchfs::async::Result<T> failure(int error) {
     return orchfs::async::Result<T>::failure(
@@ -1228,6 +1351,53 @@ void raw_close(orchfs::async::ClientTransport& transport,
   require(reply.descriptor.status == 0, "raw close failed");
 }
 
+orchfs::async::RemoteHandle raw_open_directory(
+    orchfs::async::ClientTransport& transport, std::string_view path,
+    std::uint32_t lane = 0) {
+  orchfs::async::RpcRequest request;
+  const auto reply = raw_rpc(
+      transport, orchfs::async::Opcode::open_directory,
+      make_raw_request(request, path), lane);
+  require(reply.descriptor.status == 0,
+          "raw open_directory failed");
+  return reply.descriptor.result_length;
+}
+
+void raw_close_directory(orchfs::async::ClientTransport& transport,
+                         orchfs::async::RemoteHandle handle,
+                         std::uint32_t lane = 0) {
+  orchfs::async::RpcRequest request;
+  request.handle = handle;
+  const auto reply = raw_rpc(
+      transport, orchfs::async::Opcode::close_directory,
+      make_raw_request(request), lane);
+  require(reply.descriptor.status == 0,
+          "raw close_directory failed");
+}
+
+orchfs::async::RpcDirEntry decode_one_directory_entry(
+    const RawReply& reply) {
+  require(reply.descriptor.status == 0 &&
+              reply.descriptor.result_length == 1 &&
+              reply.payload.size() == sizeof(orchfs::async::RpcDirEntry),
+          "raw directory read returned no entry");
+  orchfs::async::RpcDirEntry entry{};
+  std::memcpy(&entry, reply.payload.data(), sizeof(entry));
+  return entry;
+}
+
+orchfs::async::RpcDirEntry raw_read_one_directory_entry(
+    orchfs::async::ClientTransport& transport,
+    orchfs::async::RemoteHandle handle, std::uint32_t lane) {
+  orchfs::async::RpcRequest request;
+  request.handle = handle;
+  request.length = 1;
+  const auto reply = raw_rpc(
+      transport, orchfs::async::Opcode::read_directory_batch,
+      make_raw_request(request), lane);
+  return decode_one_directory_entry(reply);
+}
+
 orchfs::async::RpcFileStat raw_stat(
     orchfs::async::ClientTransport& transport,
     orchfs::async::RemoteHandle handle) {
@@ -1277,6 +1447,209 @@ void exercise_completion_backpressure(const std::string& endpoint) {
             "CQ retry lost a completion payload");
   }
   raw_close(transport, handle);
+}
+
+void exercise_cached_directory_dispatch(
+    const std::string& endpoint, orchfs::async::Runtime& server_runtime) {
+  const std::string relative_path = "/l2-cache-dispatch";
+  const std::string fixture = root_path + relative_path;
+  std::error_code cleanup_error;
+  std::filesystem::remove_all(fixture, cleanup_error);
+  require(std::filesystem::create_directory(fixture),
+          "cached-directory fixture creation failed");
+  for (const char* name : {"first", "second", "third"}) {
+    const int fd = ::open((fixture + "/" + name).c_str(),
+                          O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0644);
+    require(fd >= 0 && ::close(fd) == 0,
+            "cached-directory child creation failed");
+  }
+
+  auto transport = connect_raw(
+      endpoint,
+      {.lane_count = 3, .ring_capacity = 8, .data_slot_size = 4096});
+  struct stat directory_stat {};
+  require(::stat(fixture.c_str(), &directory_stat) == 0,
+          "cached-directory fixture stat failed");
+  const std::size_t inode_owner = server_runtime.owner_for(
+      static_cast<std::uint64_t>(directory_stat.st_ino));
+  std::array<std::uint32_t, 2> requester_lanes{};
+  std::size_t requester_count = 0;
+  for (std::uint32_t lane = 0; lane < 3 && requester_count < 2; ++lane) {
+    if (lane != inode_owner) {
+      requester_lanes[requester_count++] = lane;
+    }
+  }
+  require(requester_count == requester_lanes.size(),
+          "cached-directory test found too few requester lanes");
+
+  auto handle = raw_open_directory(transport, relative_path);
+  reset_directory_cache_observation(
+      DirectoryCacheBehavior::pause_first_then_hit);
+  orchfs::async::RpcRequest concurrent_read;
+  concurrent_read.handle = handle;
+  concurrent_read.length = 1;
+  const auto concurrent_payload = make_raw_request(concurrent_read);
+  raw_submit(transport, requester_lanes[0],
+             orchfs::async::Opcode::read_directory_batch,
+             concurrent_payload);
+  const auto contended_pause_deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (!cached_directory_pause_entered.load(std::memory_order_acquire)) {
+    require(std::chrono::steady_clock::now() < contended_pause_deadline,
+            "first cached directory read did not reach its pause");
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  DirectoryCachePauseRelease contended_pause_release;
+  raw_submit(transport, requester_lanes[1],
+             orchfs::async::Opcode::read_directory_batch,
+             concurrent_payload);
+  cached_directory_pause_release.store(true, std::memory_order_release);
+  const auto first_lane_entry = decode_one_directory_entry(
+      raw_receive_eventually(transport, requester_lanes[0]));
+  const auto second_lane_entry = decode_one_directory_entry(
+      raw_receive_eventually(transport, requester_lanes[1]));
+  std::array<std::int64_t, 2> contended_offsets{
+      first_lane_entry.offset, second_lane_entry.offset};
+  std::sort(contended_offsets.begin(), contended_offsets.end());
+  std::array<std::size_t, 2> contended_workers{
+      cached_directory_workers[0].load(std::memory_order_acquire),
+      cached_directory_workers[1].load(std::memory_order_acquire)};
+  std::sort(contended_workers.begin(), contended_workers.end());
+  auto expected_workers = requester_lanes;
+  std::sort(expected_workers.begin(), expected_workers.end());
+  require(cached_directory_call_count.load(std::memory_order_acquire) == 2 &&
+              contended_workers[0] == expected_workers[0] &&
+              contended_workers[1] == expected_workers[1] &&
+              cached_directory_cursors[0].load(std::memory_order_acquire) ==
+                  512 &&
+              cached_directory_cursors[1].load(std::memory_order_acquire) ==
+                  768 &&
+              contended_offsets[0] == 768 && contended_offsets[1] == 1024 &&
+              cold_directory_call_count.load(std::memory_order_acquire) == 0,
+          "contended cached reads moved workers or duplicated a cursor");
+  raw_close_directory(transport, handle);
+
+  const auto first_handle = raw_open_directory(transport, relative_path);
+  const auto second_handle = raw_open_directory(transport, relative_path);
+  reset_directory_cache_observation(DirectoryCacheBehavior::hit);
+  orchfs::async::RpcRequest first_handle_read;
+  first_handle_read.handle = first_handle;
+  first_handle_read.length = 1;
+  orchfs::async::RpcRequest second_handle_read = first_handle_read;
+  second_handle_read.handle = second_handle;
+  raw_submit(transport, requester_lanes[0],
+             orchfs::async::Opcode::read_directory_batch,
+             make_raw_request(first_handle_read));
+  raw_submit(transport, requester_lanes[1],
+             orchfs::async::Opcode::read_directory_batch,
+             make_raw_request(second_handle_read));
+  const auto independent_first = decode_one_directory_entry(
+      raw_receive_eventually(transport, requester_lanes[0]));
+  const auto independent_second = decode_one_directory_entry(
+      raw_receive_eventually(transport, requester_lanes[1]));
+  std::array<std::size_t, 2> independent_workers{
+      cached_directory_workers[0].load(std::memory_order_acquire),
+      cached_directory_workers[1].load(std::memory_order_acquire)};
+  std::sort(independent_workers.begin(), independent_workers.end());
+  require(cached_directory_call_count.load(std::memory_order_acquire) == 2 &&
+              independent_workers[0] == expected_workers[0] &&
+              independent_workers[1] == expected_workers[1] &&
+              cached_directory_cursors[0].load(std::memory_order_acquire) ==
+                  512 &&
+              cached_directory_cursors[1].load(std::memory_order_acquire) ==
+                  512 &&
+              independent_first.offset == 768 &&
+              independent_second.offset == 768 &&
+              cold_directory_call_count.load(std::memory_order_acquire) == 0,
+          "independent cached handles did not retain requester workers");
+  raw_close_directory(transport, first_handle);
+  raw_close_directory(transport, second_handle);
+
+  handle = raw_open_directory(transport, relative_path);
+  reset_directory_cache_observation(DirectoryCacheBehavior::miss);
+  const auto cold_first = raw_read_one_directory_entry(
+      transport, handle, requester_lanes[0]);
+  directory_cache_behavior.store(DirectoryCacheBehavior::hit,
+                                 std::memory_order_release);
+  const auto warm_second = raw_read_one_directory_entry(
+      transport, handle, requester_lanes[1]);
+  require(cached_directory_call_count.load(std::memory_order_acquire) == 2 &&
+              cached_directory_workers[0].load(std::memory_order_acquire) ==
+                  requester_lanes[0] &&
+              cached_directory_workers[1].load(std::memory_order_acquire) ==
+                  requester_lanes[1] &&
+              cached_directory_cursors[0].load(std::memory_order_acquire) ==
+                  512 &&
+              cached_directory_cursors[1].load(std::memory_order_acquire) ==
+                  static_cast<std::uint64_t>(cold_first.offset) &&
+              cold_directory_call_count.load(std::memory_order_acquire) == 1 &&
+              cold_directory_cursor.load(std::memory_order_acquire) == 512 &&
+              cold_directory_worker.load(std::memory_order_acquire) ==
+                  inode_owner &&
+              cold_first.offset == 768 && warm_second.offset == 1024,
+          "cold retry or subsequent cached hit advanced the cursor twice");
+  raw_close_directory(transport, handle);
+
+  handle = raw_open_directory(transport, relative_path);
+  reset_directory_cache_observation(
+      DirectoryCacheBehavior::pause_then_miss);
+  const std::uint32_t read_lane = requester_lanes[0] == 0
+      ? requester_lanes[1]
+      : requester_lanes[0];
+  orchfs::async::RpcRequest read_request;
+  read_request.handle = handle;
+  read_request.length = 1;
+  raw_submit(transport, read_lane,
+             orchfs::async::Opcode::read_directory_batch,
+             make_raw_request(read_request));
+  const auto pause_deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (!cached_directory_pause_entered.load(std::memory_order_acquire)) {
+    require(std::chrono::steady_clock::now() < pause_deadline,
+            "cached directory miss did not reach its pause");
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  DirectoryCachePauseRelease pause_release_guard;
+
+  orchfs::async::RpcRequest close_request;
+  close_request.handle = handle;
+  raw_submit(transport, 0, orchfs::async::Opcode::close_directory,
+             make_raw_request(close_request));
+  const std::uint32_t probe_lane = read_lane == 1 ? 2 : 1;
+  orchfs::async::RpcRequest probe_request;
+  probe_request.handle = handle;
+  probe_request.length = 1;
+  const auto closing_deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  bool marked_closing = false;
+  for (;;) {
+    const auto probe = raw_rpc(
+        transport, orchfs::async::Opcode::read_at,
+        make_raw_request(probe_request), probe_lane);
+    if (probe.descriptor.status == -EBADF) {
+      marked_closing = true;
+      break;
+    }
+    if (probe.descriptor.status != -EISDIR ||
+        std::chrono::steady_clock::now() >= closing_deadline) {
+      break;
+    }
+  }
+  require(marked_closing,
+          "close request did not mark the directory handle closing");
+  cached_directory_pause_release.store(true, std::memory_order_release);
+
+  const auto close_reply = raw_receive_eventually(transport, 0);
+  require(close_reply.descriptor.status == 0,
+          "close did not win the cached-miss lifecycle race");
+  const auto read_reply = raw_receive_eventually(transport, read_lane);
+  require(read_reply.descriptor.status == -EBADF &&
+              cold_directory_call_count.load(std::memory_order_acquire) == 0,
+          "cached miss retried after its directory handle closed");
+
+  reset_directory_cache_observation(DirectoryCacheBehavior::miss);
+  std::filesystem::remove_all(fixture, cleanup_error);
+  require(!cleanup_error, "cached-directory fixture cleanup failed");
 }
 
 orchfs::async::ClientTransport make_saturated_session(
@@ -1476,6 +1849,8 @@ int run_wrapper_client(const std::string& endpoint) {
     using Unlink = int (*)(const char*);
     using Rmdir = int (*)(const char*);
     using Rename = int (*)(const char*, const char*);
+    using OpenDirectory = DIR* (*)(const char*);
+    using ReadDirectory = struct dirent* (*)(DIR*);
     using AdapterShutdown = void (*)();
     using AdapterPeakInflight = std::size_t (*)();
     const auto wrapped_open = wrapper_symbol<Open>(loaded, "open");
@@ -1490,6 +1865,10 @@ int run_wrapper_client(const std::string& endpoint) {
     const auto wrapped_unlink = wrapper_symbol<Unlink>(loaded, "unlink");
     const auto wrapped_rmdir = wrapper_symbol<Rmdir>(loaded, "rmdir");
     const auto wrapped_rename = wrapper_symbol<Rename>(loaded, "rename");
+    const auto wrapped_opendir =
+        wrapper_symbol<OpenDirectory>(loaded, "opendir");
+    const auto wrapped_readdir =
+        wrapper_symbol<ReadDirectory>(loaded, "readdir");
     const auto adapter_shutdown = wrapper_symbol<AdapterShutdown>(
         loaded, "orchfs_async_adapter_shutdown");
     const auto adapter_peak_inflight = wrapper_symbol<AdapterPeakInflight>(
@@ -1866,17 +2245,43 @@ int run_wrapper_client(const std::string& endpoint) {
                                race_block.size(), 0) ==
                     static_cast<ssize_t>(race_block.size()),
             "shutdown-race adapter fixture seed failed");
+    constexpr char directory_shutdown_race_path[] =
+        "\\/adapter-directory-shutdown-race";
+    require(wrapped_mkdir(directory_shutdown_race_path, 0755) == 0,
+            "directory shutdown-race fixture creation failed");
+    const int directory_child = wrapped_open(
+        "\\/adapter-directory-shutdown-race/child",
+        O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0644);
+    require(directory_child >= 1048576 &&
+                wrapped_close(directory_child) == 0,
+            "directory shutdown-race child creation failed");
+    DIR* shutdown_race_directory =
+        wrapped_opendir(directory_shutdown_race_path);
+    require(shutdown_race_directory != nullptr,
+            "directory shutdown-race opendir failed");
     (void)::unlink(shutdown_marker.c_str());
+    const std::string directory_shutdown_marker =
+        root_path + "/.adapter-directory-shutdown-race-active";
+    (void)::unlink(directory_shutdown_marker.c_str());
     ssize_t shutdown_race_write = -1;
+    bool shutdown_race_directory_read = false;
     std::thread shutdown_race_thread([&] {
       shutdown_race_write = wrapped_pwrite(
           shutdown_race_fd, race_block.data(), race_block.size(), 0);
     });
+    std::thread directory_shutdown_race_thread([&] {
+      shutdown_race_directory_read =
+          wrapped_readdir(shutdown_race_directory) != nullptr;
+    });
     wait_for_marker(shutdown_marker);
+    wait_for_marker(directory_shutdown_marker);
     adapter_shutdown();
     shutdown_race_thread.join();
+    directory_shutdown_race_thread.join();
     require(shutdown_race_write == static_cast<ssize_t>(race_block.size()),
             "adapter shutdown did not drain an in-flight positioned write");
+    require(shutdown_race_directory_read,
+            "adapter shutdown did not drain an in-flight directory read");
     errno = 0;
     require(wrapped_pread(shutdown_race_fd, race_block.data(), 1, 0) == -1 &&
                 errno == ESHUTDOWN,
@@ -2238,6 +2643,64 @@ int run_client(const std::string& endpoint) {
                 std::errc::no_such_file_or_directory,
             "failed O_CREAT|O_DIRECTORY left a regular file behind");
 #endif
+
+    run(*runtime,
+        client.make_directory("/client-direct-async-multiplex", 0755));
+    auto multiplex_child = run(
+        *runtime,
+        client.open("/client-direct-async-multiplex/child",
+                    O_CREAT | O_RDWR, 0644));
+    run(*runtime, multiplex_child.close());
+    auto multiplex_file = run(
+        *runtime,
+        client.open("/client-direct-async-multiplex-file",
+                    O_CREAT | O_RDWR, 0644));
+    auto multiplex_directory = run(
+        *runtime,
+        client.open_directory("/client-direct-async-multiplex"));
+    std::array<orchfs::async::DirEntry, 32> multiplex_entries;
+    const std::string multiplex_marker =
+        root_path + "/.client-direct-async-multiplex-active";
+    (void)::unlink(multiplex_marker.c_str());
+    auto multiplex_submitted = runtime->submit(
+        multiplex_directory.next_batch(multiplex_entries));
+    require(static_cast<bool>(multiplex_submitted),
+            "direct/async multiplex directory submit failed");
+    for (int retry = 0;
+         retry < 500 && ::access(multiplex_marker.c_str(), F_OK) != 0;
+         ++retry) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    require(::access(multiplex_marker.c_str(), F_OK) == 0,
+            "direct/async multiplex read did not reach the server");
+    const std::array<std::byte, 1> multiplex_byte{std::byte{'M'}};
+    std::size_t multiplex_written = 0;
+    std::error_code multiplex_write_error;
+    std::thread multiplex_writer([&] {
+      auto written = multiplex_file.write_at_blocking(0, multiplex_byte);
+      if (written) {
+        multiplex_written = written.value();
+      } else {
+        multiplex_write_error = written.error();
+      }
+    });
+    multiplex_writer.join();
+    auto multiplex_joined =
+        std::move(multiplex_submitted).value().join();
+    require(static_cast<bool>(multiplex_joined),
+            "direct/async multiplex directory join failed");
+    auto multiplex_read = std::move(multiplex_joined).value();
+    require(multiplex_read && multiplex_read.value() == 1 &&
+                multiplex_entries[0].name == "child" &&
+                !multiplex_write_error && multiplex_written == 1,
+            "direct caller did not multiplex an earlier async completion");
+    run(*runtime, multiplex_directory.close());
+    run(*runtime, multiplex_file.close());
+    run(*runtime, client.unlink("/client-direct-async-multiplex/child"));
+    run(*runtime,
+        client.unlink("/client-direct-async-multiplex-file"));
+    run(*runtime,
+        client.remove_directory("/client-direct-async-multiplex"));
 
     run(*runtime, client.make_directory("/directory", 0755));
     auto directory = run(*runtime, client.open_directory("/"));
@@ -2945,6 +3408,7 @@ int main(int argc, char* argv[]) {
             "inode filesystem work escaped its Runtime owner");
 
     exercise_completion_backpressure(endpoint);
+    exercise_cached_directory_dispatch(endpoint, *runtime);
 
     const int stalled_client = connect_without_hello(endpoint);
     const auto healthy_connect_start = std::chrono::steady_clock::now();

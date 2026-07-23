@@ -46,6 +46,11 @@ class NamespaceCoordinator final {
     std::vector<SnapshotDentry> entries;
   };
 
+  struct VersionedDirectorySnapshot {
+    std::uint64_t generation{};
+    std::shared_ptr<const DirectorySnapshot> snapshot;
+  };
+
   enum class ReleaseDisposition : std::uint8_t {
     reference_remains,
     last_reference,
@@ -109,6 +114,10 @@ class NamespaceCoordinator final {
   void invalidate_directory(InodeNumber directory) noexcept;
   void mark_directory_complete(InodeNumber directory,
                                std::uint64_t byte_size) noexcept;
+  [[nodiscard]] std::uint64_t directory_generation(
+      InodeNumber directory) const noexcept;
+  [[nodiscard]] Result<VersionedDirectorySnapshot>
+  versioned_directory_snapshot(InodeNumber directory) noexcept;
   [[nodiscard]] Result<std::shared_ptr<const DirectorySnapshot>>
   directory_snapshot(InodeNumber directory,
                      std::uint64_t byte_size) noexcept;
@@ -171,7 +180,13 @@ class NamespaceCoordinator final {
   struct DentryShard {
     std::mutex mutex;
     std::unordered_map<InodeNumber, DirectoryIndex> directories;
+    std::atomic<std::uint64_t> generation{1};
   };
+
+  static void bump_directory_generation(DentryShard& shard) noexcept;
+  [[nodiscard]] Result<std::shared_ptr<const DirectorySnapshot>>
+  directory_snapshot_locked(DirectoryIndex& index,
+                            DentryShard& shard) noexcept;
 
   struct SnapshotShard {
     mutable std::mutex mutex;

@@ -22,6 +22,7 @@ enum operation_kind {
   OP_OPEN,
   OP_STAT,
   OP_LISTDIR,
+  OP_LISTDIR_WARM,
   OP_MKDIR,
 };
 
@@ -53,6 +54,7 @@ struct fixture {
 
 struct worker {
   pthread_t thread;
+  pthread_barrier_t *ready_barrier;
   pthread_barrier_t *start_barrier;
   pthread_barrier_t *finish_barrier;
   atomic_int *shared_error;
@@ -66,12 +68,13 @@ struct worker {
   uint64_t *latencies;
   size_t latency_capacity;
   size_t latency_count;
+  DIR **preopened_directories;
 };
 
 static void usage(const char *program) {
   fprintf(stderr,
           "usage: %s --path-prefix /Or/name --operation "
-          "open|stat|listdir|mkdir [options]\n"
+          "open|stat|listdir|listdir-warm|mkdir [options]\n"
           "  --threads N --operations-per-thread N --entries N\n"
           "  --latency-samples N --label text --allow-host-fs\n",
           program);
@@ -126,6 +129,8 @@ static const char *operation_name(enum operation_kind operation) {
     return "stat";
   case OP_LISTDIR:
     return "listdir";
+  case OP_LISTDIR_WARM:
+    return "listdir-warm";
   case OP_MKDIR:
     return "mkdir";
   }
@@ -140,6 +145,8 @@ static const char *operation_scope(enum operation_kind operation) {
     return "stat";
   case OP_LISTDIR:
     return "opendir+scan+closedir";
+  case OP_LISTDIR_WARM:
+    return "preopened-shared-scan";
   case OP_MKDIR:
     return "mkdir";
   }
@@ -388,23 +395,44 @@ static int run_stat(struct worker *worker, uint64_t iteration) {
   return S_ISREG(value.st_mode) ? 0 : EIO;
 }
 
-static int run_listdir(struct worker *worker) {
-  DIR *directory = opendir(worker->fixture->directories[worker->id]);
-  if (directory == NULL) {
-    return errno;
-  }
+static int scan_directory(DIR *directory, unsigned expected_entries,
+                          uint64_t *returned_items) {
   uint64_t count = 0;
   errno = 0;
   while (readdir(directory) != NULL) {
     ++count;
   }
   int error_number = errno;
+  if (error_number == 0 && count < expected_entries) {
+    error_number = EIO;
+  }
+  *returned_items = count;
+  return error_number;
+}
+
+static int run_listdir(struct worker *worker) {
+  DIR *directory = opendir(worker->fixture->directories[worker->id]);
+  if (directory == NULL) {
+    return errno;
+  }
+  uint64_t count = 0;
+  int error_number = scan_directory(
+      directory, worker->options->entries, &count);
   if (closedir(directory) != 0 && error_number == 0) {
     error_number = errno;
   }
-  if (error_number == 0 && count < worker->options->entries) {
-    error_number = EIO;
+  worker->returned_items += count;
+  return error_number;
+}
+
+static int run_listdir_warm(struct worker *worker, uint64_t iteration) {
+  DIR *directory = worker->preopened_directories[iteration];
+  if (directory == NULL) {
+    return EBADF;
   }
+  uint64_t count = 0;
+  const int error_number = scan_directory(
+      directory, worker->options->entries, &count);
   worker->returned_items += count;
   return error_number;
 }
@@ -432,14 +460,70 @@ static int run_operation(struct worker *worker, uint64_t iteration) {
     return run_stat(worker, iteration);
   case OP_LISTDIR:
     return run_listdir(worker);
+  case OP_LISTDIR_WARM:
+    return run_listdir_warm(worker, iteration);
   case OP_MKDIR:
     return run_mkdir(worker, iteration);
   }
   return EINVAL;
 }
 
+static int prepare_preopened_directories(struct worker *worker) {
+  if (worker->options->operation != OP_LISTDIR_WARM) {
+    return 0;
+  }
+  if (worker->options->operations_per_thread > SIZE_MAX ||
+      (size_t)worker->options->operations_per_thread !=
+          worker->options->operations_per_thread) {
+    return EOVERFLOW;
+  }
+  const size_t count =
+      (size_t)worker->options->operations_per_thread;
+  worker->preopened_directories = calloc(
+      count, sizeof(*worker->preopened_directories));
+  if (worker->preopened_directories == NULL) {
+    return ENOMEM;
+  }
+  for (size_t index = 0; index < count; ++index) {
+    if (atomic_load_explicit(worker->shared_error,
+                             memory_order_relaxed) != 0) {
+      return 0;
+    }
+    worker->preopened_directories[index] =
+        opendir(worker->fixture->directories[0]);
+    if (worker->preopened_directories[index] == NULL) {
+      return errno;
+    }
+  }
+  return 0;
+}
+
+static int close_preopened_directories(struct worker *worker) {
+  if (worker->preopened_directories == NULL) {
+    return 0;
+  }
+  int first_error = 0;
+  const size_t count =
+      (size_t)worker->options->operations_per_thread;
+  for (size_t index = 0; index < count; ++index) {
+    if (worker->preopened_directories[index] != NULL &&
+        closedir(worker->preopened_directories[index]) != 0 &&
+        first_error == 0) {
+      first_error = errno;
+    }
+  }
+  free(worker->preopened_directories);
+  worker->preopened_directories = NULL;
+  return first_error;
+}
+
 static void *worker_main(void *opaque) {
   struct worker *worker = opaque;
+  const int prepare_error = prepare_preopened_directories(worker);
+  if (prepare_error != 0) {
+    publish_error(worker->shared_error, prepare_error);
+  }
+  pthread_barrier_wait(worker->ready_barrier);
   pthread_barrier_wait(worker->start_barrier);
   for (uint64_t iteration = 0;
        iteration < worker->options->operations_per_thread; ++iteration) {
@@ -466,6 +550,10 @@ static void *worker_main(void *opaque) {
     ++worker->completed;
   }
   pthread_barrier_wait(worker->finish_barrier);
+  const int close_error = close_preopened_directories(worker);
+  if (close_error != 0) {
+    publish_error(worker->shared_error, close_error);
+  }
   return NULL;
 }
 
@@ -506,20 +594,43 @@ static double percentile(const uint64_t *values, size_t count,
 
 static int run_benchmark(const struct options *options,
                          const struct fixture *fixture) {
+  if (options->operation == OP_LISTDIR_WARM) {
+    DIR *warmup = opendir(fixture->directories[0]);
+    if (warmup == NULL) {
+      return errno;
+    }
+    uint64_t warmup_items = 0;
+    int warmup_error = scan_directory(
+        warmup, options->entries, &warmup_items);
+    if (closedir(warmup) != 0 && warmup_error == 0) {
+      warmup_error = errno;
+    }
+    if (warmup_error != 0) {
+      return warmup_error;
+    }
+  }
   struct worker *workers = calloc(options->threads, sizeof(*workers));
   if (workers == NULL) {
     return ENOMEM;
   }
+  pthread_barrier_t ready_barrier;
   pthread_barrier_t start_barrier;
   pthread_barrier_t finish_barrier;
+  if (pthread_barrier_init(&ready_barrier, NULL,
+                           options->threads + 1) != 0) {
+    free(workers);
+    return EAGAIN;
+  }
   if (pthread_barrier_init(&start_barrier, NULL,
                            options->threads + 1) != 0) {
+    pthread_barrier_destroy(&ready_barrier);
     free(workers);
     return EAGAIN;
   }
   if (pthread_barrier_init(&finish_barrier, NULL,
                            options->threads + 1) != 0) {
     pthread_barrier_destroy(&start_barrier);
+    pthread_barrier_destroy(&ready_barrier);
     free(workers);
     return EAGAIN;
   }
@@ -528,6 +639,7 @@ static int run_benchmark(const struct options *options,
       options->latency_sample_limit / options->threads +
       (options->latency_sample_limit % options->threads != 0);
   for (unsigned thread = 0; thread < options->threads; ++thread) {
+    workers[thread].ready_barrier = &ready_barrier;
     workers[thread].start_barrier = &start_barrier;
     workers[thread].finish_barrier = &finish_barrier;
     workers[thread].shared_error = &shared_error;
@@ -555,6 +667,7 @@ static int run_benchmark(const struct options *options,
     }
   }
 
+  pthread_barrier_wait(&ready_barrier);
   const uint64_t started = now_ns();
   pthread_barrier_wait(&start_barrier);
   pthread_barrier_wait(&finish_barrier);
@@ -630,6 +743,7 @@ static int run_benchmark(const struct options *options,
   free(latencies);
   pthread_barrier_destroy(&finish_barrier);
   pthread_barrier_destroy(&start_barrier);
+  pthread_barrier_destroy(&ready_barrier);
   free(workers);
   return error_number;
 }
@@ -674,6 +788,8 @@ int main(int argc, char **argv) {
         options.operation = OP_STAT;
       } else if (strcmp(optarg, "listdir") == 0) {
         options.operation = OP_LISTDIR;
+      } else if (strcmp(optarg, "listdir-warm") == 0) {
+        options.operation = OP_LISTDIR_WARM;
       } else if (strcmp(optarg, "mkdir") == 0) {
         options.operation = OP_MKDIR;
       } else {

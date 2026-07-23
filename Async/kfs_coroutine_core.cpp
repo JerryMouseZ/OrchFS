@@ -554,11 +554,23 @@ class JournalService final {
 
 class KfsCoroutineCore::Impl {
   static constexpr std::size_t kExtentCacheEntries = 8192;
+  static constexpr std::size_t kDirectoryCacheEntriesPerWorker = 16;
+
+  struct DirectoryCacheEntry {
+    InodeNumber inode{-1};
+    std::uint64_t generation{};
+    std::shared_ptr<const detail::NamespaceCoordinator::DirectorySnapshot>
+        snapshot;
+  };
+
+  struct alignas(64) WorkerDirectoryCache {
+    std::array<DirectoryCacheEntry, kDirectoryCacheEntriesPerWorker> entries;
+  };
 
  public:
   explicit Impl(Runtime& runtime)
       : runtime_(&runtime), device_(runtime), journal_(runtime),
-        namespace_(runtime) {}
+        namespace_(runtime), directory_cache_(runtime.worker_count()) {}
 
   Task<Result<void>> schedule_inode_owner(InodeNumber inode) {
     if (inode < 0) {
@@ -590,6 +602,15 @@ class KfsCoroutineCore::Impl {
 
   Result<FileStat> cached(InodeNumber inode) const noexcept {
     return namespace_.cached_snapshot(inode);
+  }
+
+  DirectoryCacheEntry& directory_cache_entry(
+      std::size_t worker, InodeNumber inode) noexcept {
+    const auto key = static_cast<std::uint64_t>(inode);
+    const std::size_t index =
+        static_cast<std::size_t>(detail::fmix64<false>(key)) &
+        (kDirectoryCacheEntriesPerWorker - 1U);
+    return directory_cache_[worker].entries[index];
   }
 
   static std::size_t extent_cache_index(InodeNumber inode) noexcept {
@@ -979,6 +1000,56 @@ class KfsCoroutineCore::Impl {
     co_return published;
   }
 
+  static Result<DirectoryReadResult> enumerate_directory_snapshot(
+      std::uint64_t cursor, std::span<DirectoryRecord> entries,
+      std::uint64_t byte_size,
+      const detail::NamespaceCoordinator::DirectorySnapshot& snapshot) {
+    if (snapshot.byte_size != byte_size) {
+      return errno_failure<DirectoryReadResult>(EIO);
+    }
+    if (entries.empty() || cursor >= byte_size) {
+      return Result<DirectoryReadResult>::success(
+          DirectoryReadResult{.count = 0, .next_cursor = cursor});
+    }
+
+    auto iterator = std::lower_bound(
+        snapshot.entries.begin(), snapshot.entries.end(), cursor,
+        [](const detail::NamespaceCoordinator::SnapshotDentry& entry,
+           std::uint64_t offset) {
+          return entry.dentry.offset < offset;
+        });
+    std::size_t output_count = 0;
+    std::uint64_t next_cursor = cursor;
+    while (iterator != snapshot.entries.end() &&
+           output_count < entries.size()) {
+      if (iterator->dentry.offset % ORCHFS_CORE_DIRENT_SIZE != 0 ||
+          iterator->dentry.offset > byte_size - ORCHFS_CORE_DIRENT_SIZE ||
+          iterator->name_length > iterator->name.size()) {
+        return errno_failure<DirectoryReadResult>(EIO);
+      }
+      const std::uint64_t after =
+          iterator->dentry.offset + ORCHFS_CORE_DIRENT_SIZE;
+      DirectoryRecord record{
+          .inode = static_cast<std::uint64_t>(iterator->dentry.inode),
+          .offset = static_cast<std::int64_t>(after),
+          .name_length = iterator->name_length,
+          .type = iterator->dentry.type,
+      };
+      std::memcpy(record.name.data(), iterator->name.data(),
+                  iterator->name_length);
+      entries[output_count++] = record;
+      next_cursor = after;
+      ++iterator;
+    }
+    if (iterator == snapshot.entries.end()) {
+      next_cursor = byte_size;
+    }
+    return Result<DirectoryReadResult>::success(DirectoryReadResult{
+        .count = output_count,
+        .next_cursor = next_cursor,
+    });
+  }
+
   Task<Result<NamespaceEntry>> find_child_locked(InodeNumber directory,
                                                   std::string_view name) {
     orchfs_core_inode parent{};
@@ -1169,6 +1240,10 @@ class KfsCoroutineCore::Impl {
       co_return Result<NamespaceEntry>::failure(existing.error());
     }
 
+    // Cached readers do not enter the inode-owner range arbiter. Publish the
+    // miss while this caller already owns the parent's write range, before
+    // the first namespace mutation can become visible.
+    namespace_.invalidate_directory(parent);
     ORCHFS_TRY(transaction, LogTransaction::create());
 
     orchfs_core_inode inode{};
@@ -1505,6 +1580,9 @@ class KfsCoroutineCore::Impl {
       }
     }
 
+    // Force overlapping enumerations through the cold path, which will wait
+    // behind the parent write range, before changing the directory entry.
+    namespace_.invalidate_directory(parent);
     auto state_acquired = co_await namespace_.acquire_inode_state(
         child.inode.inode);
     if (!state_acquired) {
@@ -1674,6 +1752,16 @@ class KfsCoroutineCore::Impl {
       NamespaceEntry source, std::optional<NamespaceEntry> destination,
       std::optional<NamespaceEntry> dotdot,
       std::uint64_t destination_slot) {
+    // A rename updates up to three cached directories in separate steps.
+    // Invalidate all of them while their ordered write ranges are held so a
+    // cached reader cannot retain a non-linearizable intermediate snapshot.
+    namespace_.invalidate_directory(old_parent.parent);
+    if (new_parent.parent != old_parent.parent) {
+      namespace_.invalidate_directory(new_parent.parent);
+    }
+    if (dotdot) {
+      namespace_.invalidate_directory(source.inode.inode);
+    }
     ORCHFS_TRY(transaction, LogTransaction::create());
     bool staged_orphan = false;
     InodeNumber replaced_inode = -1;
@@ -2653,6 +2741,7 @@ class KfsCoroutineCore::Impl {
   AsyncBlockDevice device_;
   JournalService journal_;
   detail::NamespaceCoordinator namespace_;
+  std::vector<WorkerDirectoryCache> directory_cache_;
   std::array<ExtentCacheEntry, kExtentCacheEntries> extent_cache_{};
 };
 
@@ -2995,6 +3084,45 @@ Task<Result<OpenedNode>> KfsCoroutineCore::open_directory(InodeNumber inode) {
   co_return result;
 }
 
+Task<Result<std::optional<DirectoryReadResult>>>
+KfsCoroutineCore::try_read_directory_cached(
+    InodeNumber inode, std::uint64_t cursor,
+    std::span<DirectoryRecord> entries) {
+  using OptionalRead = std::optional<DirectoryReadResult>;
+  if (cursor % ORCHFS_CORE_DIRENT_SIZE != 0) {
+    co_return errno_failure<OptionalRead>(EINVAL);
+  }
+  const std::size_t requester_worker = Runtime::current_worker();
+  ORCHFS_TRYV(co_await impl_->runtime_->schedule_on(requester_worker));
+  if (requester_worker >= impl_->runtime_->worker_count()) {
+    co_return Result<OptionalRead>::failure(Errc::invalid_worker);
+  }
+
+  auto& local = impl_->directory_cache_entry(requester_worker, inode);
+  const std::uint64_t generation =
+      impl_->namespace_.directory_generation(inode);
+  if (local.inode != inode || local.generation != generation ||
+      local.snapshot == nullptr) {
+    auto cached = impl_->namespace_.versioned_directory_snapshot(inode);
+    if (!cached) {
+      if (local.inode == inode) {
+        local = {};
+      }
+      co_return cached.error().value() == ENOENT
+          ? Result<OptionalRead>::success(std::nullopt)
+          : Result<OptionalRead>::failure(cached.error());
+    }
+    local.inode = inode;
+    local.generation = cached.value().generation;
+    local.snapshot = std::move(cached).value().snapshot;
+  }
+  auto enumerated = Impl::enumerate_directory_snapshot(
+      cursor, entries, local.snapshot->byte_size, *local.snapshot);
+  co_return enumerated
+      ? Result<OptionalRead>::success(enumerated.value())
+      : Result<OptionalRead>::failure(enumerated.error());
+}
+
 Task<Result<DirectoryReadResult>> KfsCoroutineCore::read_directory(
     InodeNumber inode, std::uint64_t cursor,
     std::span<DirectoryRecord> entries) {
@@ -3029,47 +3157,8 @@ Task<Result<DirectoryReadResult>> KfsCoroutineCore::read_directory(
     if (!cached) {
       result = Result<DirectoryReadResult>::failure(cached.error());
     } else {
-      const auto& snapshot_entries = cached.value()->entries;
-      auto iterator = std::lower_bound(
-          snapshot_entries.begin(), snapshot_entries.end(), cursor,
-          [](const detail::NamespaceCoordinator::SnapshotDentry& entry,
-             std::uint64_t offset) {
-            return entry.dentry.offset < offset;
-          });
-      std::size_t output_count = 0;
-      std::uint64_t next_cursor = cursor;
-      while (iterator != snapshot_entries.end() &&
-             output_count < entries.size()) {
-        if (iterator->dentry.offset % ORCHFS_CORE_DIRENT_SIZE != 0 ||
-            iterator->dentry.offset >
-                byte_size - ORCHFS_CORE_DIRENT_SIZE ||
-            iterator->name_length > iterator->name.size()) {
-          result = errno_failure<DirectoryReadResult>(EIO);
-          break;
-        }
-        const std::uint64_t after =
-            iterator->dentry.offset + ORCHFS_CORE_DIRENT_SIZE;
-        DirectoryRecord record{
-            .inode = static_cast<std::uint64_t>(iterator->dentry.inode),
-            .offset = static_cast<std::int64_t>(after),
-            .name_length = iterator->name_length,
-            .type = iterator->dentry.type,
-        };
-        std::memcpy(record.name.data(), iterator->name.data(),
-                    iterator->name_length);
-        entries[output_count++] = record;
-        next_cursor = after;
-        ++iterator;
-      }
-      if (result) {
-        if (iterator == snapshot_entries.end()) {
-          next_cursor = byte_size;
-        }
-        result = Result<DirectoryReadResult>::success(DirectoryReadResult{
-            .count = output_count,
-            .next_cursor = next_cursor,
-        });
-      }
+      result = Impl::enumerate_directory_snapshot(
+          cursor, entries, byte_size, *cached.value());
     }
   }
   auto released = co_await permit.release();

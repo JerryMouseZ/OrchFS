@@ -22,6 +22,7 @@ extern "C" {
 #include <memory>
 #include <new>
 #include <limits>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -66,6 +67,7 @@ std::atomic<bool> fail_allocation{false};
 std::atomic<bool> migration_candidate{false};
 std::atomic<std::size_t> block_query_count{0};
 std::atomic<std::size_t> strata_ensure_count{0};
+std::atomic<std::size_t> inode_snapshot_count{0};
 std::atomic<std::size_t> device_read_count{0};
 std::atomic<std::size_t> device_fail_after_reads{
     std::numeric_limits<std::size_t>::max()};
@@ -231,6 +233,29 @@ orchfs::async::Task<orchfs::async::Result<std::size_t>> heartbeat(
   co_return orchfs::async::Result<std::size_t>::success(pulses);
 }
 
+orchfs::async::Task<orchfs::async::Result<std::optional<
+    orchfs::async::DirectoryReadResult>>>
+cached_directory_read_on_worker(
+    orchfs::async::Runtime& runtime,
+    const std::shared_ptr<orchfs::async::KfsCoroutineCore>& core,
+    std::size_t worker, std::uint64_t cursor,
+    std::span<orchfs::async::DirectoryRecord> entries,
+    std::atomic<std::size_t>& before,
+    std::atomic<std::size_t>& after) {
+  auto scheduled = co_await runtime.schedule_on(worker);
+  if (!scheduled) {
+    co_return orchfs::async::Result<std::optional<
+        orchfs::async::DirectoryReadResult>>::failure(scheduled.error());
+  }
+  before.store(orchfs::async::Runtime::current_worker(),
+               std::memory_order_release);
+  auto result = co_await core->try_read_directory_cached(
+      kInode, cursor, entries);
+  after.store(orchfs::async::Runtime::current_worker(),
+              std::memory_order_release);
+  co_return result;
+}
+
 }  // namespace
 
 struct orchfs_log_transaction {
@@ -364,6 +389,7 @@ extern "C" int orchfs_log_transaction_record_allocation(
 
 extern "C" int orchfs_core_snapshot(
     std::int64_t inode, orchfs_core_inode* output) {
+  inode_snapshot_count.fetch_add(1, std::memory_order_relaxed);
   if (inode != kInode || output == nullptr) {
     return ENOENT;
   }
@@ -946,6 +972,36 @@ int main() {
   reset_directory_ssd(directory_entries);
   const std::uint64_t directory_bytes = directory_entries.size() *
       ORCHFS_CORE_DIRENT_SIZE;
+  std::array<orchfs::async::DirectoryRecord, 4> tail_records{};
+  const std::size_t directory_owner = runtime->owner_for(kInode);
+  const std::size_t requester_worker = (directory_owner + 1) %
+      runtime->worker_count();
+  std::atomic<std::size_t> cached_worker_before{
+      std::numeric_limits<std::size_t>::max()};
+  std::atomic<std::size_t> cached_worker_after{
+      std::numeric_limits<std::size_t>::max()};
+  const std::size_t snapshots_before_cached_misses =
+      inode_snapshot_count.load(std::memory_order_acquire);
+
+  auto cold_cached_zero = run(
+      *runtime,
+      cached_directory_read_on_worker(
+          *runtime, core, requester_worker, 0,
+          std::span<orchfs::async::DirectoryRecord>{}, cached_worker_before,
+          cached_worker_after));
+  require(cold_cached_zero && !cold_cached_zero.value().has_value() &&
+              device_read_count.load(std::memory_order_acquire) == 0,
+          "zero-capacity cached attempt bypassed a required cold validation");
+  auto cold_cached_eof = run(
+      *runtime,
+      cached_directory_read_on_worker(
+          *runtime, core, requester_worker, directory_bytes, tail_records,
+          cached_worker_before, cached_worker_after));
+  require(cold_cached_eof && !cold_cached_eof.value().has_value() &&
+              device_read_count.load(std::memory_order_acquire) == 0 &&
+              inode_snapshot_count.load(std::memory_order_acquire) ==
+                  snapshots_before_cached_misses,
+          "EOF cached attempt bypassed a required cold validation");
 
   auto zero_capacity = run(
       *runtime,
@@ -956,7 +1012,6 @@ int main() {
               device_read_count.load(std::memory_order_acquire) == 0,
           "zero-capacity readdir scanned or advanced the directory");
 
-  std::array<orchfs::async::DirectoryRecord, 4> tail_records{};
   auto at_directory_eof = run(
       *runtime,
       core->read_directory(kInode, directory_bytes, tail_records));
@@ -1013,6 +1068,30 @@ int main() {
 
   const std::size_t cold_device_reads =
       device_read_count.load(std::memory_order_acquire);
+  const std::size_t snapshots_before_cached =
+      inode_snapshot_count.load(std::memory_order_acquire);
+  std::array<orchfs::async::DirectoryRecord, 4> cached_records{};
+  auto requester_cached = run(
+      *runtime,
+      cached_directory_read_on_worker(
+          *runtime, core, requester_worker, 0, cached_records,
+          cached_worker_before, cached_worker_after));
+  require(requester_cached && requester_cached.value().has_value() &&
+              requester_cached.value()->count == cached_records.size() &&
+              cached_worker_before.load(std::memory_order_acquire) ==
+                  requester_worker &&
+              cached_worker_after.load(std::memory_order_acquire) ==
+                  requester_worker &&
+              requester_worker != directory_owner &&
+              device_read_count.load(std::memory_order_acquire) ==
+                  cold_device_reads &&
+              inode_snapshot_count.load(std::memory_order_acquire) ==
+                  snapshots_before_cached,
+          "cached readdir moved workers or touched owner-only core state");
+  require(std::string_view(cached_records[0].name.data(),
+                           cached_records[0].name_length) == live_names[0],
+          "requester-side cached readdir returned the wrong first entry");
+
   std::vector<orchfs::async::DirectoryRecord> all_records(
       live_names.size() + 4);
   auto warm_full = run(

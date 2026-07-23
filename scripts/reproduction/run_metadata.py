@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run isolated open/stat/listdir/mkdir workloads with optional KFS tracing."""
+"""Run isolated metadata workloads with optional KFS tracing."""
 
 from __future__ import annotations
 
@@ -26,7 +26,7 @@ FIELDS = [
     "p99_us", "returned_items", "items_per_operation", "failure_reason",
     "raw_dir", "commit",
 ]
-OPERATIONS = ("open", "stat", "listdir", "mkdir")
+OPERATIONS = ("open", "stat", "listdir", "listdir-warm", "mkdir")
 
 
 def validate_build(build: pathlib.Path, trace: bool) -> None:
@@ -110,6 +110,10 @@ def parse_tokens(path: pathlib.Path, prefix: str) -> dict[str, str]:
 def operations_for(args: argparse.Namespace, operation: str) -> int:
     if args.operations_per_thread is not None:
         return args.operations_per_thread
+    if operation == "listdir-warm":
+        # Each measured operation owns a pre-opened directory handle. Keep the
+        # pool bounded while retaining thousands of warm batch RPCs at 16T.
+        return 64 if args.scale == "paper" else 16
     if args.scale == "paper":
         return 10000 if operation in {"open", "stat"} else 1000
     return 100 if operation in {"open", "stat"} else 20

@@ -120,6 +120,37 @@ FileSystemStat from_wire(const RpcStatFs& value) noexcept {
   return detail::copy_filesystem_stat_fields<FileSystemStat>(value);
 }
 
+Result<std::size_t> decode_directory_entries(
+    const IpcDescriptor& descriptor, std::span<const std::byte> payload,
+    std::size_t requested, std::span<DirEntry> entries) {
+  if (auto error = status_error(descriptor.status)) {
+    return Result<std::size_t>::failure(error);
+  }
+  const std::size_t count = descriptor.result_length;
+  if (count > requested || payload.size() != count * sizeof(RpcDirEntry)) {
+    return Result<std::size_t>::failure(
+        std::make_error_code(std::errc::protocol_error));
+  }
+  for (std::size_t i = 0; i < count; ++i) {
+    RpcDirEntry wire{};
+    std::memcpy(&wire, payload.data() + i * sizeof(RpcDirEntry),
+                sizeof(wire));
+    if (wire.record_length != sizeof(RpcDirEntry) ||
+        wire.name_length == 0 || wire.name_length > wire.name.size() ||
+        std::memchr(wire.name.data(), '\0', wire.name_length) != nullptr) {
+      return Result<std::size_t>::failure(
+          std::make_error_code(std::errc::protocol_error));
+    }
+    entries[i] = DirEntry{
+        .inode = wire.inode,
+        .offset = wire.offset,
+        .type = wire.type,
+        .name = std::string(wire.name.data(), wire.name_length),
+    };
+  }
+  return Result<std::size_t>::success(count);
+}
+
 class ConnectAwaiter {
  public:
   ConnectAwaiter(Runtime& runtime, std::string endpoint,
@@ -541,14 +572,20 @@ class Session final : public std::enable_shared_from_this<Session> {
     descriptor.payload_length = static_cast<std::uint32_t>(
         sizeof(RpcRequest) + request_tail.size());
     descriptor.resume_worker = static_cast<std::uint32_t>(lane.owner);
+    descriptor.request_id =
+        next_request_id_.fetch_add(1, std::memory_order_relaxed);
+    if (descriptor.request_id == 0) {
+      descriptor.request_id =
+          next_request_id_.fetch_add(1, std::memory_order_relaxed);
+    }
     const auto request_head = std::span<const std::byte>(
         reinterpret_cast<const std::byte*>(&request), sizeof(request));
-    std::uint64_t request_id = 0;
+    const std::uint64_t request_id = descriptor.request_id;
     const std::uint64_t trace_started_ns = orchfs_repro_trace_begin();
     std::error_code error;
     do {
       error = transport_.try_submit_scattered(
-          lane.lane, descriptor, request_head, request_tail, &request_id);
+          lane.lane, descriptor, request_head, request_tail, nullptr);
       if (error == make_error_code(TransportErrc::would_block)) {
         cpu_relax();
       }
@@ -565,8 +602,14 @@ class Session final : public std::enable_shared_from_this<Session> {
       if (!error) {
         const auto& incoming = completion.descriptor();
         if (incoming.request_id != request_id) {
-          return Result<ReceivedIpcSlot>::failure(
-              std::make_error_code(std::errc::protocol_error));
+          // Direct callers and coroutine RPCs may share a lane. The gate
+          // makes its pending map safe to service here; dispatch earlier
+          // asynchronous completions instead of consuming and losing them.
+          if (!finish_async_completion(lane, std::move(completion))) {
+            return Result<ReceivedIpcSlot>::failure(
+                std::make_error_code(std::errc::protocol_error));
+          }
+          continue;
         }
         if (trace_started_ns != 0) {
           orchfs_repro_trace_end(
@@ -728,6 +771,15 @@ class Session final : public std::enable_shared_from_this<Session> {
 
     if (Runtime::current() == runtime_ &&
         Runtime::current_worker() == lane.owner) {
+      while (lane.transport_gate.test_and_set(std::memory_order_acquire)) {
+        if (!accepting_.load(std::memory_order_acquire)) {
+          pending->error = std::make_error_code(std::errc::not_connected);
+          finish_submit();
+          return false;
+        }
+        cpu_relax();
+      }
+      GateGuard gate_guard{&lane.transport_gate};
       outstanding_.fetch_add(1, std::memory_order_acq_rel);
       try {
         if (!lane.pending.emplace(
@@ -894,6 +946,49 @@ class Session final : public std::enable_shared_from_this<Session> {
     call->ready.notify_one();
   }
 
+  bool finish_async_completion(LaneState& lane,
+                               ReceivedIpcSlot completion) noexcept {
+    const auto descriptor = completion.descriptor();
+    const auto received_payload = completion.payload();
+    auto found = lane.pending.find(descriptor.request_id);
+    if (found == lane.pending.end()) {
+      return false;
+    }
+    auto pending = std::move(found->second);
+    lane.pending.erase(found);
+    if (pending->blocking_call != nullptr) {
+      finish_blocking_pending(pending, {}, std::move(completion));
+      return true;
+    }
+    if (pending->direct_response) {
+      if (received_payload.size() > pending->response_target.size()) {
+        finish_pending(pending,
+                       std::make_error_code(std::errc::protocol_error));
+        return true;
+      }
+      if (!received_payload.empty()) {
+        std::memcpy(pending->response_target.data(), received_payload.data(),
+                    received_payload.size());
+      }
+      finish_pending(pending, {}, descriptor, {}, received_payload.size());
+      return true;
+    }
+    std::vector<std::byte> payload;
+    try {
+      payload.resize(received_payload.size());
+      if (!received_payload.empty()) {
+        std::memcpy(payload.data(), received_payload.data(),
+                    received_payload.size());
+      }
+    } catch (...) {
+      finish_pending(pending,
+                     std::make_error_code(std::errc::not_enough_memory));
+      return true;
+    }
+    finish_pending(pending, {}, descriptor, std::move(payload));
+    return true;
+  }
+
   void fail_lane(LaneState& lane, std::error_code error) noexcept {
     std::vector<std::shared_ptr<Pending>> failed;
     try {
@@ -995,44 +1090,7 @@ class Session final : public std::enable_shared_from_this<Session> {
         return true;
       }
 
-      const auto descriptor = completion.descriptor();
-      const auto received_payload = completion.payload();
-      auto found = lane.pending.find(descriptor.request_id);
-      if (found == lane.pending.end()) {
-        continue;
-      }
-      auto pending = std::move(found->second);
-      lane.pending.erase(found);
-      if (pending->blocking_call != nullptr) {
-        finish_blocking_pending(pending, {}, std::move(completion));
-        continue;
-      }
-      if (pending->direct_response) {
-        if (received_payload.size() > pending->response_target.size()) {
-          finish_pending(
-              pending, std::make_error_code(std::errc::protocol_error));
-          continue;
-        }
-        if (!received_payload.empty()) {
-          std::memcpy(pending->response_target.data(), received_payload.data(),
-                      received_payload.size());
-        }
-        finish_pending(pending, {}, descriptor, {}, received_payload.size());
-        continue;
-      }
-      std::vector<std::byte> payload;
-      try {
-        payload.resize(received_payload.size());
-        if (!received_payload.empty()) {
-          std::memcpy(payload.data(), received_payload.data(),
-                      received_payload.size());
-        }
-      } catch (...) {
-        finish_pending(pending,
-                       std::make_error_code(std::errc::not_enough_memory));
-        continue;
-      }
-      finish_pending(pending, {}, descriptor, std::move(payload));
+      (void)finish_async_completion(lane, std::move(completion));
     }
   }
 
@@ -1809,34 +1867,29 @@ Task<Result<std::size_t>> Directory::next_batch(
   ORCHFS_TRY(reply, co_await session_->rpc(
       Opcode::read_directory_batch,
       make_request(session_->max_payload(), request)));
-  if (auto error = status_error(reply.descriptor.status)) {
-    co_return Result<std::size_t>::failure(error);
+  co_return decode_directory_entries(reply.descriptor, reply.payload,
+                                     requested, entries);
+}
+
+Result<std::size_t> Directory::next_batch_blocking(
+    std::span<DirEntry> entries) {
+  if (!valid()) {
+    return Result<std::size_t>::failure(Errc::invalid_handle);
   }
-  const std::size_t count = reply.descriptor.result_length;
-  if (count > requested ||
-      reply.payload.size() != count * sizeof(RpcDirEntry)) {
-    co_return Result<std::size_t>::failure(
-        std::make_error_code(std::errc::protocol_error));
+  const std::size_t max_entries =
+      session_->max_payload() / sizeof(RpcDirEntry);
+  const std::size_t requested = std::min(entries.size(), max_entries);
+  RpcRequest request;
+  request.handle = handle_;
+  request.length = requested;
+  auto received = session_->rpc_header_blocking(
+      Opcode::read_directory_batch, request);
+  if (!received) {
+    return Result<std::size_t>::failure(received.error());
   }
-  for (std::size_t i = 0; i < count; ++i) {
-    RpcDirEntry wire{};
-    std::memcpy(&wire,
-                reply.payload.data() + i * sizeof(RpcDirEntry),
-                sizeof(wire));
-    if (wire.record_length != sizeof(RpcDirEntry) ||
-        wire.name_length == 0 || wire.name_length > wire.name.size() ||
-        std::memchr(wire.name.data(), '\0', wire.name_length) != nullptr) {
-      co_return Result<std::size_t>::failure(
-          std::make_error_code(std::errc::protocol_error));
-    }
-    entries[i] = DirEntry{
-        .inode = wire.inode,
-        .offset = wire.offset,
-        .type = wire.type,
-        .name = std::string(wire.name.data(), wire.name_length),
-    };
-  }
-  co_return Result<std::size_t>::success(count);
+  auto completion = std::move(received).value();
+  return decode_directory_entries(completion.descriptor(),
+                                  completion.payload(), requested, entries);
 }
 
 Task<Result<void>> Directory::close() {

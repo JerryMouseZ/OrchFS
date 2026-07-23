@@ -472,7 +472,7 @@ if(BUILD_TESTING)
       ENVIRONMENT "TSAN_OPTIONS=die_after_fork=0:halt_on_error=1")
   endif()
 
-  foreach(ORCHFS_METADATA_OPERATION open stat listdir mkdir)
+  foreach(ORCHFS_METADATA_OPERATION open stat listdir listdir-warm mkdir)
     add_test(NAME metadata_benchmark_${ORCHFS_METADATA_OPERATION}_host
       COMMAND orchfs_metadata_bench
         --path-prefix

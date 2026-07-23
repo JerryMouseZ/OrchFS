@@ -6,6 +6,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <string>
 #include <type_traits>
@@ -124,6 +125,18 @@ class AsyncFilesystem {
       std::string path) = 0;
   [[nodiscard]] virtual Task<Result<OpenedNode>> open_directory(
       InodeNumber inode) = 0;
+  // A hit must retain an immutable snapshot without moving the caller to a
+  // filesystem owner. The default is a safe miss for filesystems without an
+  // enumeration cache.
+  [[nodiscard]] virtual Task<Result<std::optional<DirectoryReadResult>>>
+  try_read_directory_cached(InodeNumber inode, std::uint64_t cursor,
+                            std::span<DirectoryRecord> entries) {
+    (void)inode;
+    (void)cursor;
+    (void)entries;
+    co_return Result<std::optional<DirectoryReadResult>>::success(
+        std::nullopt);
+  }
   [[nodiscard]] virtual Task<Result<DirectoryReadResult>> read_directory(
       InodeNumber inode, std::uint64_t cursor,
       std::span<DirectoryRecord> entries) = 0;

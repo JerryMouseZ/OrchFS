@@ -51,7 +51,7 @@ using orchfs::async::RuntimeOptions;
 using orchfs::async::Task;
 
 constexpr int kMaximumLocalFd = 1048575;
-constexpr std::size_t kDirectoryBatchSize = 32;
+constexpr std::size_t kDirectoryBatchSize = 256;
 constexpr std::uint64_t kDirectoryTokenMagic = 0x4f52434844495231ULL;
 
 bool repro_leveldb_lock_noop_enabled() noexcept {
@@ -143,9 +143,12 @@ struct FileSlot {
   SlotState state{SlotState::open};
 };
 
+struct DirectorySlot;
+
 struct DirectoryToken {
   std::uint64_t magic{kDirectoryTokenMagic};
   pid_t owner_pid{::getpid()};
+  DirectorySlot *slot{};
 };
 
 struct DirectorySlot {
@@ -175,7 +178,7 @@ struct AdapterState {
   std::shared_ptr<SessionEpoch> current_epoch;
   std::uint64_t next_epoch{1};
   std::error_code initialization_error;
-  bool accepting_calls{true};
+  std::atomic<bool> accepting_calls{true};
   std::atomic<std::size_t> active_calls{0};
   std::atomic<std::size_t> peak_active_calls{0};
   std::atomic<bool> ever_connected{false};
@@ -312,7 +315,9 @@ public:
       : adapter_(&adapter), epoch_(std::move(epoch)) {}
   ~EpochLease() {
     if (adapter_) {
-      finish_active_call(*adapter_);
+      AdapterState *adapter = std::exchange(adapter_, nullptr);
+      epoch_.reset();
+      finish_active_call(*adapter);
     }
   }
   EpochLease(const EpochLease &) = delete;
@@ -338,7 +343,11 @@ public:
       : adapter_(&adapter), slot_(std::move(slot)), epoch_(slot_->epoch) {}
   ~SlotLease() {
     if (adapter_) {
-      finish_slot_call(*adapter_, *slot_);
+      AdapterState *adapter = std::exchange(adapter_, nullptr);
+      Slot *slot = slot_.get();
+      epoch_.reset();
+      slot_.reset();
+      finish_slot_call(*adapter, *slot);
     }
   }
   SlotLease(const SlotLease &) = delete;
@@ -361,7 +370,32 @@ private:
 };
 
 using FileLease = SlotLease<FileSlot>;
-using DirectoryLease = SlotLease<DirectorySlot>;
+
+class DirectoryLease {
+public:
+  DirectoryLease(AdapterState &adapter, DirectorySlot &slot) noexcept
+      : adapter_(&adapter), slot_(&slot) {}
+  ~DirectoryLease() {
+    if (slot_ && slot_->inflight.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+      slot_->inflight.notify_all();
+    }
+  }
+  DirectoryLease(const DirectoryLease &) = delete;
+  DirectoryLease &operator=(const DirectoryLease &) = delete;
+  DirectoryLease(DirectoryLease &&other) noexcept
+      : adapter_(std::exchange(other.adapter_, nullptr)),
+        slot_(std::exchange(other.slot_, nullptr)) {}
+
+  AdapterState &adapter() const noexcept { return *adapter_; }
+  DirectorySlot &slot() const noexcept { return *slot_; }
+  const std::shared_ptr<SessionEpoch> &shared_epoch() const noexcept {
+    return slot_->epoch;
+  }
+
+private:
+  AdapterState *adapter_;
+  DirectorySlot *slot_;
+};
 
 template <typename T>
 Result<T> run(Runtime &runtime, Task<Result<T>> task) {
@@ -378,12 +412,13 @@ Result<T> run(SessionEpoch &epoch, Task<Result<T>> task) {
 }
 
 bool ready_locked(const AdapterState &adapter) noexcept {
-  return adapter.accepting_calls && adapter.runtime && adapter.current_epoch &&
+  return adapter.accepting_calls.load(std::memory_order_acquire) &&
+         adapter.runtime && adapter.current_epoch &&
          adapter.current_epoch->client.valid();
 }
 
 std::error_code unavailable_error_locked(const AdapterState &adapter) noexcept {
-  if (!adapter.accepting_calls) {
+  if (!adapter.accepting_calls.load(std::memory_order_acquire)) {
     return orchfs::async::make_error_code(Errc::runtime_stopping);
   }
   return adapter.initialization_error
@@ -622,29 +657,32 @@ template <typename Return, typename Operation, typename Success>
 
 std::optional<DirectoryLease>
 acquire_directory(AdapterState &adapter, DIR *directory) noexcept {
-  OwnerLease lifecycle_lock(adapter.lifecycle_owner);
-  if (!adapter.accepting_calls) {
+  if (!adapter.accepting_calls.load(std::memory_order_acquire)) {
     errno = ESHUTDOWN;
     return std::nullopt;
   }
-  auto slot = find_directory(adapter, directory);
-  if (!slot) {
+  auto *token = reinterpret_cast<DirectoryToken *>(directory);
+  if (!token || token->magic != kDirectoryTokenMagic ||
+      token->owner_pid != adapter.owner_pid || !token->slot) {
     errno = EBADF;
     return std::nullopt;
   }
-  OwnerLease slot_lock(slot->owner);
-  if (slot->state != SlotState::open) {
+  DirectorySlot &slot = *token->slot;
+  OwnerLease slot_lock(slot.owner);
+  if (!adapter.accepting_calls.load(std::memory_order_acquire)) {
+    errno = ESHUTDOWN;
+    return std::nullopt;
+  }
+  if (slot.state != SlotState::open) {
     errno = EBADF;
     return std::nullopt;
   }
-  if (!slot->epoch || !slot->epoch->client.valid()) {
-    errno = errno_from_error(unavailable_error_locked(adapter));
+  if (!slot.epoch || !slot.epoch->client.valid()) {
+    errno = ENOTCONN;
     return std::nullopt;
   }
-  slot->inflight.fetch_add(1, std::memory_order_acq_rel);
-  begin_active_call(adapter);
-  return std::optional<DirectoryLease>(std::in_place, adapter,
-                                       std::move(slot));
+  slot.inflight.fetch_add(1, std::memory_order_acq_rel);
+  return std::optional<DirectoryLease>(std::in_place, adapter, slot);
 }
 
 void populate_stat(const FileStat &input, struct stat &output) noexcept {
@@ -748,7 +786,10 @@ Entry *read_directory_entry(DirectoryLease &lease,
   OwnerLease lock(slot.owner);
   if (slot.cursor == slot.count) {
     slot.cursor = 0;
-    auto result = run(lease.epoch(), slot.directory.next_batch(slot.batch));
+    slot.count = 0;
+    begin_active_call(lease.adapter());
+    EpochLease remote_call(lease.adapter(), lease.shared_epoch());
+    auto result = slot.directory.next_batch_blocking(slot.batch);
     if (!result) {
       return fail(result.error(), static_cast<Entry *>(nullptr));
     }
@@ -934,27 +975,33 @@ extern "C" void orchfs_async_adapter_shutdown(void) {
     slot->state = SlotState::closed;
   }
 
-  auto directories = adapter.directories.exchange(
-      std::make_shared<const DirectoryTable>(), std::memory_order_acq_rel);
+  // Directory tokens are also the wrapper's dispatch markers. Retain their
+  // immutable table as terminal tombstones so a concurrent or post-shutdown
+  // classification never reads freed storage. The slots themselves are made
+  // inert below while Runtime is still alive.
+  auto directories = adapter.directories.load(std::memory_order_acquire);
   for (const auto &[token, slot] : *directories) {
     {
       OwnerLease lock(slot->owner);
       slot->state = SlotState::closing;
-      wait_for_slot_calls(*slot);
+    }
+    wait_for_slot_calls(*slot);
+    {
+      OwnerLease lock(slot->owner);
       if (slot->epoch) {
         (void)run(*slot->epoch, slot->directory.close());
       }
+      slot->directory = Directory{};
+      slot->epoch.reset();
       slot->state = SlotState::closed;
     }
-    delete reinterpret_cast<DirectoryToken *>(token);
+    (void)token;
   }
 
-  // Destroy every slot while Runtime is still alive. A failed remote close
+  // Destroy file slots while Runtime is still alive. A failed remote close
   // leaves RAII handles that perform best-effort detached cleanup from their
-  // destructors; letting these maps outlive runtime.reset() would leave their
-  // Session::runtime_ pointers dangling.
+  // destructors. Directory slots remain reachable only as inert tombstones.
   files.reset();
-  directories.reset();
 
   if (adapter.current_epoch && adapter.current_epoch->client.valid()) {
     (void)run(*adapter.current_epoch,
@@ -1074,10 +1121,14 @@ extern "C" int orchfs_async_close(int fd) {
     // must still retire it instead of leaking it until a pathname reconnect.
     {
       OwnerLease slot_lock(slot->owner);
-      slot->state = SlotState::closed;
+      slot->file = File{};
       slot->directory.reset();
+      slot->epoch.reset();
+      slot->state = SlotState::closed;
     }
     erase_file(adapter, fd, slot);
+    slot.reset();
+    call.reset();
     return 0;
   }
   auto result = run(call->epoch(), slot->file.close());
@@ -1085,10 +1136,14 @@ extern "C" int orchfs_async_close(int fd) {
     if (!call->epoch().client.valid()) {
       {
         OwnerLease slot_lock(slot->owner);
-        slot->state = SlotState::closed;
+        slot->file = File{};
         slot->directory.reset();
+        slot->epoch.reset();
+        slot->state = SlotState::closed;
       }
       erase_file(adapter, fd, slot);
+      slot.reset();
+      call.reset();
       return 0;
     }
     // close(2) failures leave this compatibility handle usable so callers can
@@ -1107,9 +1162,13 @@ extern "C" int orchfs_async_close(int fd) {
       (void)run(call->epoch(), slot->directory->close());
       slot->directory.reset();
     }
+    slot->file = File{};
+    slot->epoch.reset();
     slot->state = SlotState::closed;
   }
   erase_file(adapter, fd, slot);
+  slot.reset();
+  call.reset();
   return 0;
 }
 
@@ -1465,6 +1524,7 @@ extern "C" DIR *orchfs_async_opendir(const char *path) {
     auto slot = std::make_shared<DirectorySlot>(
         std::move(opened).value(), epoch->shared_epoch());
     auto token = std::make_unique<DirectoryToken>();
+    token->slot = slot.get();
     DIR *key = reinterpret_cast<DIR *>(token.get());
     insert_directory(adapter, key, std::move(slot));
     (void)token.release();
@@ -1481,10 +1541,10 @@ extern "C" int orchfs_async_is_directory(DIR *directory) {
     return 0;
   }
   // DIR is opaque, but every valid libc DIR object has readable object
-  // storage. Copying its first bytes as character representation is safe and
-  // avoids both dereferencing it as our type and a permanent token registry.
-  // Inherited tokens retain the marker after fork and therefore stay on the
-  // adapter path, where the new process-local map rejects them with EBADF.
+  // storage. Tokens stay allocated as inert tombstones after terminal adapter
+  // shutdown, so classification cannot race their destruction. Inherited
+  // tokens retain the marker after fork and stay on the adapter path, where
+  // acquire_directory rejects their owner PID before touching the stale slot.
   std::uint64_t magic = 0;
   std::memcpy(&magic, directory, sizeof(magic));
   return magic == kDirectoryTokenMagic ? 1 : 0;
@@ -1541,6 +1601,8 @@ extern "C" int orchfs_async_closedir(DIR *directory) {
   }
   {
     OwnerLease slot_lock(slot->owner);
+    slot->directory = Directory{};
+    slot->epoch.reset();
     slot->state = SlotState::closed;
   }
   erase_directory(adapter, directory, slot);
@@ -1549,5 +1611,7 @@ extern "C" int orchfs_async_closedir(DIR *directory) {
     token->magic = 0;
   }
   delete token;
+  slot.reset();
+  call.reset();
   return 0;
 }

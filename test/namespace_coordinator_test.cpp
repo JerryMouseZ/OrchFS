@@ -308,6 +308,16 @@ int main() {
               initial_snapshot.value()->entries[0].name_view() == "first" &&
               initial_snapshot.value()->entries[1].name_view() == "second",
           "complete canonical directory did not build a sorted snapshot");
+  const auto initial_generation = coordinator.directory_generation(410);
+  auto intrinsic_size_snapshot =
+      coordinator.versioned_directory_snapshot(410);
+  require(intrinsic_size_snapshot &&
+              intrinsic_size_snapshot.value().generation ==
+                  initial_generation &&
+              intrinsic_size_snapshot.value().snapshot ==
+                  initial_snapshot.value() &&
+              intrinsic_size_snapshot.value().snapshot->byte_size == 512,
+          "cached-read reload did not preserve the intrinsic byte size");
 
   std::vector<NamespaceCoordinator::SnapshotDentry> unsorted;
   unsorted.push_back(snapshot_dentry("tail", 423, 768));
@@ -367,9 +377,13 @@ int main() {
   require(erased_snapshot && erased_snapshot.value()->entries.size() == 3 &&
               old_snapshot->entries.size() == 3,
           "complete directory erase did not preserve snapshot isolation");
+  const auto generation_before_missing_erase =
+      coordinator.directory_generation(420);
   coordinator.erase_dentry(420, "missing", 1024);
   require(!coordinator.directory_complete(420, 1024) &&
-              !coordinator.directory_snapshot(420, 1024),
+              !coordinator.directory_snapshot(420, 1024) &&
+              coordinator.directory_generation(420) >
+                  generation_before_missing_erase,
           "missing erase did not downgrade an inconsistent complete index");
 
   std::vector<NamespaceCoordinator::SnapshotDentry> duplicate_offset;
