@@ -226,6 +226,11 @@ class Runner:
     def __init__(self, args: argparse.Namespace, output: pathlib.Path):
         self.args = args
         self.output = output
+        self.kfs_durability = os.environ.get(
+            "ORCHFS_KFS_DURABILITY", "strict")
+        if self.kfs_durability not in {"posix", "strict"}:
+            raise RuntimeError(
+                "ORCHFS_KFS_DURABILITY must be exactly 'posix' or 'strict'")
         self.raw = output / "raw"
         self.csv_dir = output / "csv"
         self.trace_dir = output / "trace"
@@ -474,6 +479,9 @@ class Runner:
         return block
 
     def validate(self) -> None:
+        append_manifest(self.output, {
+            "async_kfs_durability": self.kfs_durability,
+        })
         expected = f"BDF={self.args.bdf};NSID={self.args.nsid};DAX={self.args.dax}"
         if os.environ.get("ORCHFS_REPRO_DESTRUCTIVE") != expected:
             raise RuntimeError(
@@ -544,6 +552,7 @@ class Runner:
                 f"{run_dir}:{int(traced)}".encode()).hexdigest()[:16]
             endpoint = f"/tmp/orchfs-r-{endpoint_tag}.sock"
             env = self.spdk_environment() | {
+                "ORCHFS_KFS_DURABILITY": self.kfs_durability,
                 "ORCHFS_KFS_WORKERS": str(case.workers),
                 "ORCHFS_KFS_CPU_LIST": self.format_cpu_list(
                     self.kfs_runtime_cpus(
@@ -562,6 +571,9 @@ class Runner:
                 }
             if extra_environment:
                 env |= extra_environment
+            # The validated outer selection is the manifest's source of truth;
+            # per-case additions must not silently run a different mode.
+            env["ORCHFS_KFS_DURABILITY"] = self.kfs_durability
             command = self.sudo_env(env, [str(build / "kfs_main")])
         self.command_log.write(
             f"{dt.datetime.now(dt.timezone.utc).isoformat()}\t{shlex.join(command)} &\n")

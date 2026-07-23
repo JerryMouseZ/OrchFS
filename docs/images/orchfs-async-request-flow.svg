@@ -195,16 +195,16 @@
 <!-- journal -->
 <g id="node9" class="node">
 <title>journal</title>
-<path fill="#f7f4ff" stroke="#36556f" stroke-width="1.25" d="M1454,-411.45C1454,-411.45 1298,-411.45 1298,-411.45 1292,-411.45 1286,-405.45 1286,-399.45 1286,-399.45 1286,-371.45 1286,-371.45 1286,-365.45 1292,-359.45 1298,-359.45 1298,-359.45 1454,-359.45 1454,-359.45 1460,-359.45 1466,-365.45 1466,-371.45 1466,-371.45 1466,-399.45 1466,-399.45 1466,-405.45 1460,-411.45 1454,-411.45"/>
+<path fill="#f7f4ff" stroke="#36556f" stroke-width="1.25" d="M1449,-411.45C1449,-411.45 1303,-411.45 1303,-411.45 1297,-411.45 1291,-405.45 1291,-399.45 1291,-399.45 1291,-371.45 1291,-371.45 1291,-365.45 1297,-359.45 1303,-359.45 1303,-359.45 1449,-359.45 1449,-359.45 1455,-359.45 1461,-365.45 1461,-371.45 1461,-371.45 1461,-399.45 1461,-399.45 1461,-405.45 1455,-411.45 1449,-411.45"/>
 <text text-anchor="middle" x="1376" y="-394.65" font-family="DejaVu Sans" font-size="11.00" fill="#102a43">Foreground journal</text>
-<text text-anchor="middle" x="1376" y="-382.65" font-family="DejaVu Sans" font-size="11.00" fill="#102a43">commit after data durability</text>
-<text text-anchor="middle" x="1376" y="-370.65" font-family="DejaVu Sans" font-size="11.00" fill="#102a43">if metadata changes</text>
+<text text-anchor="middle" x="1376" y="-382.65" font-family="DejaVu Sans" font-size="11.00" fill="#102a43">metadata commit awaited</text>
+<text text-anchor="middle" x="1376" y="-370.65" font-family="DejaVu Sans" font-size="11.00" fill="#102a43">posix defers device flush</text>
 </g>
 <!-- core&#45;&gt;journal -->
 <g id="edge4" class="edge">
 <title>core&#45;&gt;journal</title>
-<path fill="none" stroke="#7c5cc4" stroke-width="1.8" d="M1394.53,-713.2C1458.41,-614.87 1459.79,-516.53 1398.67,-418.2"/>
-<polygon fill="#7c5cc4" stroke="#7c5cc4" stroke-width="1.8" points="1400.87,-416.71 1394.55,-411.72 1396.38,-419.56 1400.87,-416.71"/>
+<path fill="none" stroke="#7c5cc4" stroke-width="1.8" d="M1393.5,-713.2C1453.77,-614.97 1455.13,-516.73 1397.58,-418.49"/>
+<polygon fill="#7c5cc4" stroke="#7c5cc4" stroke-width="1.8" points="1399.71,-416.87 1393.52,-411.72 1395.15,-419.61 1399.71,-416.87"/>
 </g>
 <!-- pmem -->
 <g id="node11" class="node">
@@ -241,8 +241,8 @@
 <!-- journal&#45;&gt;core -->
 <g id="edge5" class="edge">
 <title>journal&#45;&gt;core</title>
-<path fill="none" stroke="#e36b2c" stroke-width="1.8" stroke-dasharray="5,2" d="M1357.45,-411.72C1293.58,-510.06 1292.21,-608.39 1353.35,-706.73"/>
-<polygon fill="#e36b2c" stroke="#e36b2c" stroke-width="1.8" points="1351.15,-708.22 1357.47,-713.2 1355.64,-705.36 1351.15,-708.22"/>
+<path fill="none" stroke="#e36b2c" stroke-width="1.8" stroke-dasharray="5,2" d="M1358.48,-411.72C1298.22,-509.96 1296.87,-608.19 1354.44,-706.43"/>
+<polygon fill="#e36b2c" stroke="#e36b2c" stroke-width="1.8" points="1352.31,-708.05 1358.5,-713.2 1356.87,-705.32 1352.31,-708.05"/>
 </g>
 <!-- migration -->
 <g id="node10" class="node">

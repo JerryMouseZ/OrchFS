@@ -1350,14 +1350,16 @@ extern "C" int orchfs_async_ftruncate(int fd, off_t length) {
 }
 
 extern "C" int orchfs_async_fsync(int fd) {
-  auto lease = acquire_file(state(), fd);
+  auto &adapter = state();
+  auto lease = acquire_file(adapter, fd);
   if (!lease) {
     return -1;
   }
-  // Every successful write response already includes its selected SSD
-  // durability action and the inode-owner PMEM fence.  Keeping fsync local
-  // avoids a second SHM round trip while still validating the descriptor.
-  return 0;
+  if (lease->slot().file.write_is_durable_on_completion()) {
+    return 0;
+  }
+  auto result = run(lease->epoch(), lease->slot().file.sync());
+  return result ? 0 : fail(result.error(), -1);
 }
 
 extern "C" int orchfs_async_fcntl(int fd, int command, ...) {

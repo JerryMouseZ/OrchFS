@@ -9,7 +9,7 @@
 namespace orchfs::async {
 
 inline constexpr std::uint32_t kIpcMagic = 0x4f524348U;  // "ORCH"
-inline constexpr std::uint32_t kIpcProtocolVersion = 3;
+inline constexpr std::uint32_t kIpcProtocolVersion = 4;
 inline constexpr std::uint32_t kIpcCacheLineSize = 64;
 // Linux limits one SCM_RIGHTS control message to 253 file descriptors. One
 // memfd plus two eventfds per lane leaves room for at most 126 lanes; keep a
@@ -57,6 +57,7 @@ enum class DescriptorFlag : std::uint16_t {
     response = 1U << 1U,
     has_payload = 1U << 2U,
     end_of_stream = 1U << 3U,
+    write_durable = 1U << 4U,
 };
 
 [[nodiscard]] constexpr DescriptorFlag operator|(DescriptorFlag lhs,

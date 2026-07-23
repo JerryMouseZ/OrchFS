@@ -544,6 +544,17 @@ class JournalService final {
 
 }  // namespace
 
+Result<DurabilityMode> parse_durability_mode(
+    std::string_view value) noexcept {
+  if (value == "posix") {
+    return Result<DurabilityMode>::success(DurabilityMode::posix);
+  }
+  if (value == "strict") {
+    return Result<DurabilityMode>::success(DurabilityMode::strict);
+  }
+  return errno_failure<DurabilityMode>(EINVAL);
+}
+
 class KfsCoroutineCore::Impl {
   static constexpr std::size_t kExtentCacheEntries = 8192;
   static constexpr std::size_t kDirectoryCacheEntriesPerWorker = 16;
@@ -560,9 +571,35 @@ class KfsCoroutineCore::Impl {
   };
 
  public:
-  explicit Impl(Runtime& runtime)
+  explicit Impl(Runtime& runtime, DurabilityMode durability)
       : runtime_(&runtime), device_(runtime), journal_(runtime),
-        namespace_(runtime), directory_cache_(runtime.worker_count()) {}
+        namespace_(runtime), directory_cache_(runtime.worker_count()),
+        durability_(durability) {}
+
+  [[nodiscard]] bool strict_durability() const noexcept {
+    return durability_ == DurabilityMode::strict;
+  }
+
+  [[nodiscard]] bool write_durable_on_completion() const noexcept {
+    return strict_durability() ||
+           device_.write_durability() != DeviceWriteDurability::flush;
+  }
+
+  Task<Result<void>> durability_fence() {
+    Result<void> result = Result<void>::success();
+    if (!strict_durability() &&
+        device_.write_durability() == DeviceWriteDurability::flush) {
+      auto flushed = co_await device_.flush();
+      if (!flushed) {
+        result = Result<void>::failure(flushed.error());
+      }
+    }
+    const int metadata_error = orchfs_core_persist_pmem();
+    if (metadata_error != 0 && result) {
+      result = errno_failure<void>(metadata_error);
+    }
+    co_return result;
+  }
 
   Task<Result<void>> schedule_inode_owner(InodeNumber inode) {
     if (inode < 0) {
@@ -2621,7 +2658,8 @@ class KfsCoroutineCore::Impl {
       if (bytes_written != expected) {
         co_return errno_failure<WriteResult>(EIO);
       }
-      if (device_.write_durability() == DeviceWriteDurability::flush) {
+      if ((strict_durability() || external_transaction != nullptr) &&
+          device_.write_durability() == DeviceWriteDurability::flush) {
         ORCHFS_TRYV(co_await device_.flush());
       }
     }
@@ -2650,10 +2688,12 @@ class KfsCoroutineCore::Impl {
       }
     }
 
-    // nvm_write() uses non-temporal stores.  This must execute on the inode
+    // nvm_write() uses non-temporal stores. This must execute on the inode
     // owner that issued them; a later journal fence on worker 0 cannot order
-    // stores from another core.  SSD completion/FUA/flush has already made the
-    // data durable before metadata can be committed below.
+    // stores from another core. Strict mode has also completed any required
+    // device flush here. POSIX mode deliberately permits the journaled mapping
+    // to become durable before a later device flush, giving it data=writeback
+    // crash semantics until an explicit durability fence.
     error = orchfs_core_persist_pmem();
     if (error != 0) {
       co_return errno_failure<WriteResult>(error);
@@ -2667,6 +2707,11 @@ class KfsCoroutineCore::Impl {
       }
     }
     if (owned_transaction) {
+      // RECORD_PMEM updates become visible only when commit applies their redo
+      // records. The transaction abort path also restores live metadata and
+      // releases allocations. Awaiting the commit is therefore a visibility
+      // and ownership requirement in both modes; POSIX mode defers only the
+      // device flush.
       ORCHFS_TRYV(co_await journal_.commit(owned_transaction->release()));
       error = orchfs_core_snapshot(inode, &snapshot);
       if (error == 0) {
@@ -2701,6 +2746,7 @@ class KfsCoroutineCore::Impl {
   detail::NamespaceCoordinator namespace_;
   std::vector<WorkerDirectoryCache> directory_cache_;
   std::array<ExtentCacheEntry, kExtentCacheEntries> extent_cache_{};
+  DurabilityMode durability_;
 };
 
 KfsCoroutineCore::KfsCoroutineCore(std::unique_ptr<Impl> impl) noexcept
@@ -2709,10 +2755,10 @@ KfsCoroutineCore::KfsCoroutineCore(std::unique_ptr<Impl> impl) noexcept
 KfsCoroutineCore::~KfsCoroutineCore() = default;
 
 Result<std::shared_ptr<KfsCoroutineCore>> KfsCoroutineCore::create(
-    Runtime& runtime) {
+    Runtime& runtime, DurabilityMode durability) {
   try {
     auto core = std::shared_ptr<KfsCoroutineCore>(
-        new KfsCoroutineCore(std::make_unique<Impl>(runtime)));
+        new KfsCoroutineCore(std::make_unique<Impl>(runtime, durability)));
     return Result<std::shared_ptr<KfsCoroutineCore>>::success(std::move(core));
   } catch (const std::bad_alloc&) {
     return Result<std::shared_ptr<KfsCoroutineCore>>::failure(
@@ -2773,6 +2819,10 @@ Task<Result<WriteResult>> KfsCoroutineCore::write(
   trace.finish(result ? result.value().bytes : 0,
                result ? std::error_code{} : result.error());
   co_return result;
+}
+
+bool KfsCoroutineCore::write_is_durable_on_completion() const noexcept {
+  return impl_->write_durable_on_completion();
 }
 
 Task<Result<FileStat>> KfsCoroutineCore::stat(std::string path) {
@@ -2952,10 +3002,15 @@ Task<Result<void>> KfsCoroutineCore::sync(InodeNumber inode) {
   ORCHFS_TRY(range, impl_->range_for(inode));
   ORCHFS_TRY(permit, co_await range->acquire(
       0, kWholeFile, RangeMode::write));
-  const int metadata_error = orchfs_core_persist_pmem();
-  Result<void> result = metadata_error == 0
-      ? Result<void>::success()
-      : errno_failure<void>(metadata_error);
+  Result<void> result = Result<void>::success();
+  if (impl_->strict_durability()) {
+    const int metadata_error = orchfs_core_persist_pmem();
+    if (metadata_error != 0) {
+      result = errno_failure<void>(metadata_error);
+    }
+  } else {
+    result = co_await impl_->durability_fence();
+  }
   auto released = co_await permit.release();
   detail::fold_range_lock_release(result, released);
   trace.finish(0, result ? std::error_code{} : result.error());
@@ -3237,6 +3292,10 @@ Task<Result<void>> KfsCoroutineCore::close_directory(OpenedNode node) {
     co_return errno_failure<void>(EBADF);
   }
   co_return co_await impl_->release(node);
+}
+
+Task<Result<void>> KfsCoroutineCore::shutdown() {
+  co_return co_await impl_->durability_fence();
 }
 
 }  // namespace orchfs::async

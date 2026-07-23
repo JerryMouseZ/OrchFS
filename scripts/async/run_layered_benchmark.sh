@@ -15,6 +15,7 @@ device_offset=${ORCHFS_LAYERED_BENCHMARK_DEVICE_OFFSET:-2199023255552}
 endpoint=${ORCHFS_ASYNC_ENDPOINT:-/tmp/orchfs-layered-benchmark-$$.sock}
 bdf=${ORCHFS_SPDK_PCI_BDF:-}
 nsid=${ORCHFS_SPDK_NSID:-}
+kfs_durability=${ORCHFS_KFS_DURABILITY-strict}
 
 die() {
   printf 'layered benchmark: %s\n' "$*" >&2
@@ -25,6 +26,8 @@ die() {
   die 'set ORCHFS_LAYERED_BENCHMARK_DESTRUCTIVE=ERASE_AND_REFORMAT; raw writes and mkfs destroy the selected namespace'
 [[ -n ${bdf} && -n ${nsid} ]] ||
   die 'ORCHFS_SPDK_PCI_BDF and ORCHFS_SPDK_NSID are required'
+[[ ${kfs_durability} == posix || ${kfs_durability} == strict ]] ||
+  die "ORCHFS_KFS_DURABILITY must be exactly 'posix' or 'strict'"
 [[ ${runs} == 5 ]] || die 'the acceptance protocol requires exactly five runs'
 [[ ${coroutines} =~ ^[0-9]+$ && ${coroutines} -gt 0 ]] ||
   die 'ORCHFS_ASYNC_BENCHMARK_COROUTINES must be a positive integer'
@@ -81,8 +84,11 @@ mkdir -p -- "${result_dir}"
 sample_file=${result_dir}/samples.tsv
 output_file=${result_dir}/benchmark.log
 server_log=${result_dir}/kfs-server.log
+manifest_file=${result_dir}/manifest.tsv
 : > "${sample_file}"
 : > "${output_file}"
+printf 'key\tvalue\nasync_kfs_durability\t%s\n' \
+  "${kfs_durability}" > "${manifest_file}"
 
 server_pid=
 cleanup() {
@@ -95,9 +101,11 @@ trap cleanup EXIT INT TERM
 
 record_sample() {
   local layer=$1 phase=$2 run=$3 mib=$4 iops=$5 p99=$6 line=$7
-  printf '%s\t%s\t%s\t%s\t%s\t%s\n' \
-    "${layer}" "${phase}" "${run}" "${mib}" "${iops}" "${p99}" >> "${sample_file}"
-  printf '%s\n' "${line}" | tee -a "${output_file}"
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+    "${layer}" "${phase}" "${run}" "${mib}" "${iops}" "${p99}" \
+    "${kfs_durability}" >> "${sample_file}"
+  printf '%s kfs_durability=%s\n' "${line}" "${kfs_durability}" |
+    tee -a "${output_file}"
 }
 
 run_raw() {
@@ -125,6 +133,7 @@ printf 'layered benchmark results: %s\n' "${result_dir}" | tee -a "${output_file
 printf 'target=%s nsid=%s server_cpus=%s client_cpus=%s qd=%s coroutines=%s operations=%s\n' \
   "${bdf}" "${nsid}" "${server_cpus}" "${client_cpus}" \
   "${coroutines}" "${coroutines}" "${operations}" | tee -a "${output_file}"
+printf 'kfs_durability=%s\n' "${kfs_durability}" | tee -a "${output_file}"
 
 for workload in write read; do
   phase=${workload}
@@ -149,6 +158,7 @@ env \
   tee -a "${output_file}"
 
 common_server_env=(
+  "ORCHFS_KFS_DURABILITY=${kfs_durability}"
   "ORCHFS_KFS_WORKERS=${worker_count}"
   "ORCHFS_KFS_CPU_LIST=${server_cpus}"
   "ORCHFS_IPC_HUGEPAGES=1"
@@ -227,7 +237,7 @@ median_value() {
 }
 
 summary_file=${result_dir}/median.tsv
-printf 'layer\tphase\tMiB_per_s\tIOPS\tp99_us\n' > "${summary_file}"
+printf 'layer\tphase\tMiB_per_s\tIOPS\tp99_us\tkfs_durability\n' > "${summary_file}"
 for key in \
   'raw_spdk write' 'raw_spdk read' \
   'async_block_device_direct write+sync' 'async_block_device_direct read' \
@@ -239,8 +249,9 @@ for key in \
   p99=$(median_value "${layer}" "${phase}" 6)
   [[ -n ${mib} && -n ${iops} && -n ${p99} ]] ||
     die "missing one of five samples for ${layer} ${phase}"
-  printf '%s\t%s\t%s\t%s\t%s\n' \
-    "${layer}" "${phase}" "${mib}" "${iops}" "${p99}" |
+  printf '%s\t%s\t%s\t%s\t%s\t%s\n' \
+    "${layer}" "${phase}" "${mib}" "${iops}" "${p99}" \
+    "${kfs_durability}" |
     tee -a "${summary_file}" "${output_file}"
 done
 

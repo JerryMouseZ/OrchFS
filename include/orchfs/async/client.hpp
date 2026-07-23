@@ -104,6 +104,7 @@ class File {
   Task<Result<FileSystemStat>> statfs();
   Task<Result<void>> truncate(std::uint64_t size);
   Task<Result<void>> sync();
+  [[nodiscard]] bool write_is_durable_on_completion() const noexcept;
   Task<Result<int>> get_flags();
   Task<Result<void>> set_flags(int flags);
   Task<Result<void>> close();
@@ -116,9 +117,11 @@ class File {
       std::span<const std::byte> buffer);
   Task<Result<std::uint64_t>> seek_unlocked(std::int64_t offset, int whence);
 
-  File(std::shared_ptr<Session> session, RemoteHandle handle) noexcept;
+  File(std::shared_ptr<Session> session, RemoteHandle handle,
+       bool write_durable) noexcept;
   std::shared_ptr<Session> session_;
   RemoteHandle handle_{kInvalidRemoteHandle};
+  bool write_durable_{};
   RangeArbiter offset_gate_;
 
   friend class Client;

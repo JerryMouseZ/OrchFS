@@ -78,6 +78,8 @@ std::atomic<std::size_t> transaction_create_count{0};
 std::atomic<std::size_t> transaction_commit_count{0};
 std::atomic<std::size_t> transaction_abort_count{0};
 std::atomic<int> transaction_commit_error{0};
+std::atomic<bool> transaction_commit_paused{false};
+std::atomic<bool> transaction_commit_entered{false};
 std::atomic<std::size_t> inode_snapshot_count{0};
 std::atomic<std::size_t> device_read_count{0};
 std::atomic<std::size_t> device_fail_after_reads{
@@ -88,6 +90,7 @@ std::atomic<std::size_t> last_device_write_sequence{0};
 std::atomic<std::size_t> last_flush_sequence{0};
 std::atomic<std::size_t> last_persist_sequence{0};
 std::atomic<std::size_t> last_commit_sequence{0};
+std::atomic<std::size_t> last_commit_finish_sequence{0};
 thread_local orchfs_log_transaction* bound_transaction{};
 
 struct PendingPmem {
@@ -140,11 +143,14 @@ void reset_write_observation() {
   transaction_commit_count.store(0, std::memory_order_release);
   transaction_abort_count.store(0, std::memory_order_release);
   transaction_commit_error.store(0, std::memory_order_release);
+  transaction_commit_paused.store(false, std::memory_order_release);
+  transaction_commit_entered.store(false, std::memory_order_release);
   event_sequence.store(0, std::memory_order_release);
   last_device_write_sequence.store(0, std::memory_order_release);
   last_flush_sequence.store(0, std::memory_order_release);
   last_persist_sequence.store(0, std::memory_order_release);
   last_commit_sequence.store(0, std::memory_order_release);
+  last_commit_finish_sequence.store(0, std::memory_order_release);
 }
 
 void reset_path_observation() {
@@ -399,10 +405,17 @@ extern "C" int orchfs_log_transaction_commit(
   }
   transaction_commit_count.fetch_add(1, std::memory_order_relaxed);
   last_commit_sequence.store(record_event(), std::memory_order_release);
+  transaction_commit_entered.store(true, std::memory_order_release);
+  transaction_commit_entered.notify_all();
+  while (transaction_commit_paused.load(std::memory_order_acquire)) {
+    transaction_commit_paused.wait(true, std::memory_order_acquire);
+  }
   const int injected_error =
       transaction_commit_error.load(std::memory_order_acquire);
   if (injected_error != 0) {
     orchfs_log_transaction_abort(transaction);
+    last_commit_finish_sequence.store(record_event(),
+                                      std::memory_order_release);
     return injected_error;
   }
   for (const auto& write : transaction->pmem_writes) {
@@ -410,6 +423,8 @@ extern "C" int orchfs_log_transaction_commit(
               pmem.begin() + write.offset);
   }
   delete transaction;
+  last_commit_finish_sequence.store(record_event(),
+                                    std::memory_order_release);
   return 0;
 }
 
@@ -681,6 +696,7 @@ extern "C" int submit_device_sync(
     return injected_error;
   }
   device_flush_count.fetch_add(1, std::memory_order_relaxed);
+  device_flush_count.notify_all();
   last_flush_sequence.store(record_event(), std::memory_order_release);
   completion(context, 0, 0);
   return 0;
@@ -756,14 +772,30 @@ extern "C" int orchfs_migration_has_pending(void) {
 }
 
 int main() {
+  auto posix_mode = orchfs::async::parse_durability_mode("posix");
+  auto strict_mode = orchfs::async::parse_durability_mode("strict");
+  require(posix_mode &&
+              posix_mode.value() == orchfs::async::DurabilityMode::posix &&
+              strict_mode && strict_mode.value() ==
+                  orchfs::async::DurabilityMode::strict,
+          "durability configuration rejected a supported value");
+  for (const std::string_view invalid : {"", "POSIX", " strict", "writeback"}) {
+    auto parsed = orchfs::async::parse_durability_mode(invalid);
+    require(!parsed && parsed.error().value() == EINVAL,
+            "durability configuration accepted an invalid value");
+  }
+
   orchfs::async::RuntimeOptions options;
   options.worker_count = 2;
   auto created = orchfs::async::Runtime::create(std::move(options));
   require(static_cast<bool>(created), "Runtime create failed");
   auto runtime = std::move(created).value();
-  auto core_result = orchfs::async::KfsCoroutineCore::create(*runtime);
+  auto core_result = orchfs::async::KfsCoroutineCore::create(
+      *runtime, orchfs::async::DurabilityMode::strict);
   require(static_cast<bool>(core_result), "KFS core create failed");
   auto core = std::move(core_result).value();
+  require(core->write_is_durable_on_completion(),
+          "strict durability capability was not published");
 
   const std::string embedded_nul_path{"/bad\0name", 9};
   auto embedded_nul_stat = run(*runtime, core->stat(embedded_nul_path));
@@ -1480,7 +1512,88 @@ int main() {
             "capacity-1/2 pagination missed EOF or read the device");
   }
 
+  auto strict_shutdown = run(*runtime, core->shutdown());
+  require(static_cast<bool>(strict_shutdown),
+          "strict core shutdown fence failed");
   core.reset();
+
+  auto posix_core_result = orchfs::async::KfsCoroutineCore::create(*runtime);
+  require(static_cast<bool>(posix_core_result),
+          "POSIX-default KFS core create failed");
+  auto posix_core = std::move(posix_core_result).value();
+  device_durability.store(ORCHFS_DEVICE_DURABILITY_FLUSH,
+                          std::memory_order_release);
+  require(!posix_core->write_is_durable_on_completion(),
+          "flush-backed POSIX durability capability was not published");
+  device_durability.store(ORCHFS_DEVICE_DURABILITY_COMPLETION,
+                          std::memory_order_release);
+  require(posix_core->write_is_durable_on_completion(),
+          "completion-backed POSIX durability capability was not published");
+
+  reset_ssd(file_size);
+  device_durability.store(ORCHFS_DEVICE_DURABILITY_FLUSH,
+                          std::memory_order_release);
+  transaction_commit_paused.store(true, std::memory_order_release);
+  auto write_submitted = runtime->submit(
+      posix_core->write(kInode, 1, large_partial, false));
+  require(static_cast<bool>(write_submitted),
+          "POSIX write fixture was not submitted");
+  auto write_handle = std::move(write_submitted).value();
+  transaction_commit_entered.wait(false, std::memory_order_acquire);
+  require(!write_handle.ready() &&
+              device_flush_count.load(std::memory_order_acquire) == 0 &&
+              last_commit_finish_sequence.load(std::memory_order_acquire) == 0,
+          "POSIX write flushed the device or skipped its visibility commit");
+  transaction_commit_paused.store(false, std::memory_order_release);
+  transaction_commit_paused.notify_all();
+  auto write_joined = std::move(write_handle).join();
+  require(write_joined && write_joined.value() &&
+              write_joined.value().value().bytes == large_partial.size() &&
+              device_flush_count.load(std::memory_order_acquire) == 0 &&
+              last_commit_finish_sequence.load(std::memory_order_acquire) != 0,
+          "POSIX write did not await its visibility commit");
+
+  auto posix_synced = run(*runtime, posix_core->sync(kInode));
+  require(posix_synced &&
+              device_flush_count.load(std::memory_order_acquire) == 1 &&
+              last_flush_sequence.load(std::memory_order_acquire) <
+                  last_persist_sequence.load(std::memory_order_acquire),
+          "POSIX sync did not run its ordered device/PMEM fence");
+
+  reset_ssd(file_size);
+  device_durability.store(ORCHFS_DEVICE_DURABILITY_FLUSH,
+                          std::memory_order_release);
+  auto close_node = run(*runtime, posix_core->open("/", O_RDWR, 0));
+  require(static_cast<bool>(close_node),
+          "POSIX close fixture did not retain its inode reference");
+  auto closed = run(*runtime, posix_core->close(close_node.value()));
+  require(closed &&
+              device_flush_count.load(std::memory_order_acquire) == 0,
+          "POSIX close became an implicit durability fence");
+
+  reset_ssd(file_size);
+  transaction_commit_error.store(EIO, std::memory_order_release);
+  auto failed_write = run(
+      *runtime, posix_core->write(kInode, 1, large_partial, false));
+  require(!failed_write && failed_write.error().value() == EIO &&
+              transaction_abort_count.load(std::memory_order_acquire) == 1,
+          "POSIX write did not report its journal visibility failure");
+  transaction_commit_error.store(0, std::memory_order_release);
+
+  reset_ssd(file_size);
+  device_durability.store(ORCHFS_DEVICE_DURABILITY_FLUSH,
+                          std::memory_order_release);
+  auto teardown_write = run(
+      *runtime, posix_core->write(kInode, 1, large_partial, false));
+  require(teardown_write &&
+              device_flush_count.load(std::memory_order_acquire) == 0,
+          "POSIX teardown fixture write failed or flushed early");
+  auto shutdown = run(*runtime, posix_core->shutdown());
+  require(shutdown &&
+              device_flush_count.load(std::memory_order_acquire) == 1,
+          "POSIX shutdown did not complete its device/PMEM fence");
+  posix_core.reset();
+
   runtime->request_stop();
   require(static_cast<bool>(runtime->join()), "Runtime shutdown failed");
   runtime.reset();
@@ -1493,7 +1606,8 @@ int main() {
           "single-worker Runtime create failed");
   auto single_runtime = std::move(single_created).value();
   auto single_core_result =
-      orchfs::async::KfsCoroutineCore::create(*single_runtime);
+      orchfs::async::KfsCoroutineCore::create(
+          *single_runtime, orchfs::async::DurabilityMode::strict);
   require(static_cast<bool>(single_core_result),
           "single-worker KFS core create failed");
   auto single_core = std::move(single_core_result).value();
@@ -1513,6 +1627,9 @@ int main() {
   require(heartbeat_joined && heartbeat_joined.value() &&
               heartbeat_joined.value().value() > 1,
           "single-worker heartbeat did not progress during complex I/O");
+  auto single_shutdown = run(*single_runtime, single_core->shutdown());
+  require(static_cast<bool>(single_shutdown),
+          "single-worker core shutdown fence failed");
   single_core.reset();
   single_runtime->request_stop();
   require(static_cast<bool>(single_runtime->join()),

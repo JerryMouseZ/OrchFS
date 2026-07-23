@@ -4,11 +4,24 @@
 #include "orchfs/async/result.hpp"
 
 #include <cstddef>
+#include <cstdint>
 #include <memory>
+#include <string_view>
 
 namespace orchfs::async {
 
 class Runtime;
+
+enum class DurabilityMode : std::uint8_t {
+  posix,
+  strict,
+};
+
+// Parse an explicit ORCHFS_KFS_DURABILITY value. The environment-variable
+// default is applied by the caller; empty and otherwise unknown values are
+// rejected instead of silently selecting a mode.
+[[nodiscard]] Result<DurabilityMode> parse_durability_mode(
+    std::string_view value) noexcept;
 
 // Production AsyncFilesystem adapter for the on-media OrchFS layout.  The
 // module converts logical file operations into explicit asynchronous device
@@ -16,7 +29,7 @@ class Runtime;
 class KfsCoroutineCore final : public AsyncFilesystem {
  public:
   [[nodiscard]] static Result<std::shared_ptr<KfsCoroutineCore>> create(
-      Runtime& runtime);
+      Runtime& runtime, DurabilityMode durability = DurabilityMode::posix);
 
   ~KfsCoroutineCore() override;
 
@@ -36,6 +49,7 @@ class KfsCoroutineCore final : public AsyncFilesystem {
   [[nodiscard]] Task<Result<WriteResult>> write(
       InodeNumber inode, std::uint64_t offset,
       std::span<const std::byte> source, bool append) override;
+  [[nodiscard]] bool write_is_durable_on_completion() const noexcept override;
 
   [[nodiscard]] Task<Result<FileStat>> stat(std::string path) override;
   [[nodiscard]] Task<Result<FileStat>> stat(InodeNumber inode) override;
@@ -75,6 +89,10 @@ class KfsCoroutineCore final : public AsyncFilesystem {
   // the same namespace gate, inode range map, allocator, and device phases as
   // foreground I/O. The bool result reports whether more candidates remain.
   [[nodiscard]] Task<Result<bool>> migrate(std::size_t max_operations);
+
+  // Complete the configured device and PMEM durability fence before KFS tears
+  // down its metadata cache or backing device.
+  [[nodiscard]] Task<Result<void>> shutdown();
 
  private:
   class Impl;

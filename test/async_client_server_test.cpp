@@ -81,6 +81,9 @@ std::atomic<std::size_t> inode_owner_call_count{0};
 std::atomic<bool> inode_called_off_owner{false};
 std::atomic<std::size_t> synchronous_write_sync_count{0};
 std::atomic<std::size_t> data_synchronous_write_sync_count{0};
+std::atomic<std::size_t> adapter_fsync_sync_count{0};
+std::atomic<std::size_t> durable_adapter_fsync_sync_count{0};
+std::atomic<bool> host_writes_durable{false};
 enum class DirectoryCacheBehavior : int {
   miss,
   hit,
@@ -371,6 +374,10 @@ void require(bool condition, std::string_view message) {
 
 class HostAsyncFilesystem final : public orchfs::async::AsyncFilesystem {
  public:
+  [[nodiscard]] bool write_is_durable_on_completion() const noexcept override {
+    return host_writes_durable.load(std::memory_order_acquire);
+  }
+
   orchfs::async::Task<orchfs::async::Result<orchfs::async::OpenedNode>> open(
       std::string path, int flags, std::uint32_t mode) override {
     co_return open_impl(-1, std::move(path), flags, mode);
@@ -566,6 +573,11 @@ class HostAsyncFilesystem final : public orchfs::async::AsyncFilesystem {
     } else if (file_path_is(fd, "/data-synchronous-write")) {
       data_synchronous_write_sync_count.fetch_add(1,
                                                    std::memory_order_relaxed);
+    } else if (file_path_is(fd, "/adapter-fsync")) {
+      adapter_fsync_sync_count.fetch_add(1, std::memory_order_relaxed);
+    } else if (file_path_is(fd, "/adapter-durable-fsync")) {
+      durable_adapter_fsync_sync_count.fetch_add(1,
+                                                  std::memory_order_relaxed);
     }
     if (orchfs_fsync(fd) != 0) {
       co_return failure_void(current_error(EIO));
@@ -577,6 +589,9 @@ class HostAsyncFilesystem final : public orchfs::async::AsyncFilesystem {
       std::string path, std::uint32_t mode) override {
     if (orchfs_mkdir(path.c_str(), static_cast<std::uint16_t>(mode)) != 0) {
       co_return failure_void(current_error(EIO));
+    }
+    if (path == "/adapter-enable-durable") {
+      host_writes_durable.store(true, std::memory_order_release);
     }
     co_return orchfs::async::Result<void>::success();
   }
@@ -1845,6 +1860,7 @@ int run_wrapper_client(const std::string& endpoint) {
     using Read = ssize_t (*)(int, void*, std::size_t);
     using Write = ssize_t (*)(int, const void*, std::size_t);
     using Lseek = off_t (*)(int, off_t, int);
+    using Fsync = int (*)(int);
     using Mkdir = int (*)(const char*, mode_t);
     using Unlink = int (*)(const char*);
     using Rmdir = int (*)(const char*);
@@ -1861,6 +1877,7 @@ int run_wrapper_client(const std::string& endpoint) {
     const auto wrapped_read = wrapper_symbol<Read>(loaded, "read");
     const auto wrapped_write = wrapper_symbol<Write>(loaded, "write");
     const auto wrapped_lseek = wrapper_symbol<Lseek>(loaded, "lseek");
+    const auto wrapped_fsync = wrapper_symbol<Fsync>(loaded, "fsync");
     const auto wrapped_mkdir = wrapper_symbol<Mkdir>(loaded, "mkdir");
     const auto wrapped_unlink = wrapper_symbol<Unlink>(loaded, "unlink");
     const auto wrapped_rmdir = wrapper_symbol<Rmdir>(loaded, "rmdir");
@@ -1873,6 +1890,13 @@ int run_wrapper_client(const std::string& endpoint) {
         loaded, "orchfs_async_adapter_shutdown");
     const auto adapter_peak_inflight = wrapper_symbol<AdapterPeakInflight>(
         loaded, "orchfs_async_adapter_peak_inflight");
+
+    const int fsync_fd = wrapped_open(
+        "\\/adapter-fsync", O_CREAT | O_TRUNC | O_RDWR | O_CLOEXEC, 0644);
+    require(fsync_fd >= 1048576 && wrapped_pwrite(fsync_fd, "F", 1, 0) == 1 &&
+                wrapped_fsync(fsync_fd) == 0 && wrapped_close(fsync_fd) == 0 &&
+                wrapped_unlink("\\/adapter-fsync") == 0,
+            "wrapper fsync did not complete its explicit sync RPC");
 
     require(wrapped_mkdir("\\/adapter-openat-directory", 0755) == 0,
             "wrapper mkdir fixture failed");
@@ -2234,6 +2258,19 @@ int run_wrapper_client(const std::string& endpoint) {
                 wrapped_unlink(reconnect_old_path) == 0 &&
                 wrapped_unlink(reconnect_new_path) == 0,
             "adapter reconnect fixture cleanup failed");
+
+    require(wrapped_mkdir("\\/adapter-enable-durable", 0755) == 0,
+            "durable-write capability fixture creation failed");
+    const int durable_fsync_fd = wrapped_open(
+        "\\/adapter-durable-fsync",
+        O_CREAT | O_TRUNC | O_RDWR | O_CLOEXEC, 0644);
+    require(durable_fsync_fd >= 1048576 &&
+                wrapped_pwrite(durable_fsync_fd, "D", 1, 0) == 1 &&
+                wrapped_fsync(durable_fsync_fd) == 0 &&
+                wrapped_close(durable_fsync_fd) == 0 &&
+                wrapped_unlink("\\/adapter-durable-fsync") == 0 &&
+                wrapped_rmdir("\\/adapter-enable-durable") == 0,
+            "adapter did not honor the negotiated durable-write capability");
 
     constexpr char shutdown_race_path[] = "\\/adapter-shutdown-race";
     const std::string shutdown_marker =
@@ -2830,9 +2867,9 @@ int run_client(const std::string& endpoint) {
         *runtime,
         client.open("/synchronous-write-failure",
                     O_CREAT | O_RDWR | O_TRUNC | O_SYNC, 0644));
-    require(run(*runtime, failed_synchronous_file.write(message)) ==
-                message.size(),
-            "O_SYNC write added a redundant durability fence");
+    require(run_error(*runtime, failed_synchronous_file.write(message)) ==
+                std::errc::io_error,
+            "O_SYNC write did not propagate its durability fence error");
     run(*runtime, failed_synchronous_file.close());
 #ifdef O_DSYNC
     auto data_synchronous_file = run(
@@ -3247,13 +3284,17 @@ int main(int argc, char* argv[]) {
     require(::waitpid(child, &status, 0) == child, "waitpid failed");
     require(WIFEXITED(status) && WEXITSTATUS(status) == 0,
             "client process failed");
-    require(synchronous_write_sync_count.load(std::memory_order_relaxed) == 0,
-            "O_SYNC write executed a redundant durability fence");
+    require(synchronous_write_sync_count.load(std::memory_order_relaxed) == 1,
+            "O_SYNC write did not execute exactly one durability fence");
 #ifdef O_DSYNC
     require(data_synchronous_write_sync_count.load(
-                std::memory_order_relaxed) == 0,
-            "O_DSYNC write executed a redundant durability fence");
+                std::memory_order_relaxed) == 1,
+            "O_DSYNC write did not execute exactly one durability fence");
 #endif
+    if (!skip_wrapper) {
+      require(adapter_fsync_sync_count.load(std::memory_order_relaxed) == 1,
+              "adapter fsync did not execute exactly one sync RPC");
+    }
     orchfs::async::ServerSessionStats prior_session_stats;
     if (!skip_wrapper) {
       const std::string reconnect_ready =
@@ -3305,6 +3346,9 @@ int main(int argc, char* argv[]) {
               "waitpid wrapper client failed");
       require(WIFEXITED(wrapper_status) && WEXITSTATUS(wrapper_status) == 0,
               "wrapper client process failed");
+      require(durable_adapter_fsync_sync_count.load(
+                  std::memory_order_relaxed) == 0,
+              "durable-write capability issued a redundant sync RPC");
     }
 
     orchfs::async::ServerSessionStats session_stats;

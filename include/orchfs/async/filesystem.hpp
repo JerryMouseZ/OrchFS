@@ -100,6 +100,13 @@ class AsyncFilesystem {
       InodeNumber inode, std::uint64_t offset,
       std::span<const std::byte> source, bool append) = 0;
 
+  // True when a successful write already includes the filesystem's complete
+  // durability fence. Servers and clients use this to avoid issuing a second
+  // fence for O_SYNC/O_DSYNC or explicit fsync/fdatasync.
+  [[nodiscard]] virtual bool write_is_durable_on_completion() const noexcept {
+    return false;
+  }
+
   [[nodiscard]] virtual Task<Result<FileStat>> stat(std::string path) = 0;
   [[nodiscard]] virtual Task<Result<FileStat>> stat(InodeNumber inode) = 0;
   [[nodiscard]] virtual Task<Result<FileSystemStat>> statfs(

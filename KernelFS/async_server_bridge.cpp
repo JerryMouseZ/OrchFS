@@ -268,6 +268,16 @@ int orchfs_async_runtime_start(void) {
             std::chrono::milliseconds(watchdog_shutdown_timeout_ms);
         runtime_options.watchdog_abort_on_shutdown_timeout =
             watchdog_abort_on_shutdown != 0;
+        orchfs::async::DurabilityMode durability =
+            orchfs::async::DurabilityMode::posix;
+        if (const char *configured = std::getenv("ORCHFS_KFS_DURABILITY");
+            configured != nullptr) {
+            auto parsed = orchfs::async::parse_durability_mode(configured);
+            if (!parsed) {
+                return to_errno(parsed.error());
+            }
+            durability = std::move(parsed).value();
+        }
         auto runtime_result =
             orchfs::async::Runtime::create(std::move(runtime_options));
         if (!runtime_result) {
@@ -275,7 +285,8 @@ int orchfs_async_runtime_start(void) {
         }
         state.runtime = std::move(runtime_result).value();
         auto filesystem =
-            orchfs::async::KfsCoroutineCore::create(*state.runtime);
+            orchfs::async::KfsCoroutineCore::create(*state.runtime,
+                                                    durability);
         if (!filesystem) {
             state.runtime->request_stop();
             (void)state.runtime->join();
@@ -383,6 +394,18 @@ int orchfs_async_server_stop(void) {
             error = to_errno(joined.error());
         }
         state.server.reset();
+    }
+    // Stop and join migration before issuing the final device/PMEM fence.
+    orchfs_async_migration_stop();
+    if (state.runtime && state.filesystem) {
+        auto drained = state.runtime->block_on(state.filesystem->shutdown());
+        if (!drained) {
+            if (error == 0) {
+                error = to_errno(drained.error());
+            }
+        } else if (!drained.value() && error == 0) {
+            error = to_errno(drained.value().error());
+        }
     }
     return error;
 }

@@ -257,6 +257,7 @@ struct HandleState {
   std::uint64_t offset{};
   std::uint64_t directory_cursor{kNotDirectoryCursor};
   bool directory_stream{false};
+  bool write_durable{};
   std::atomic<int> open_flags{O_RDONLY};
   std::atomic<bool> closing{false};
   std::atomic<std::size_t> active_writes{0};
@@ -744,12 +745,13 @@ class ServerSession final : public std::enable_shared_from_this<ServerSession> {
   }
 
   RemoteHandle add_handle(OpenedNode node, int flags,
-                          bool directory_cursor) {
+                          bool directory_cursor, bool write_durable = false) {
     auto state = std::make_shared<HandleState>();
     state->inode = node.inode;
     state->type = node.type;
     state->open_flags.store(flags, std::memory_order_relaxed);
     state->directory_stream = directory_cursor;
+    state->write_durable = write_durable;
     state->directory_cursor = directory_cursor ? kDirectoryCursorInitial
                                                : kNotDirectoryCursor;
     const RemoteHandle id =
@@ -854,8 +856,14 @@ class ServerSession final : public std::enable_shared_from_this<ServerSession> {
       fail(completion, ENOTDIR);
 #endif
     } else {
+      const bool write_durable =
+          filesystem_->write_is_durable_on_completion();
       completion.descriptor.result_length = add_handle(
-          opened.value(), stored_open_flags(parsed.request.open_flags), false);
+          opened.value(), stored_open_flags(parsed.request.open_flags), false,
+          write_durable);
+      if (write_durable) {
+        completion.descriptor.flags |= DescriptorFlag::write_durable;
+      }
     }
 
     if (life) {
@@ -1071,6 +1079,16 @@ class ServerSession final : public std::enable_shared_from_this<ServerSession> {
         if (implicit || append) {
           handle->offset = written.value().offset + written.value().bytes;
         }
+      }
+    }
+
+    if (completion.descriptor.status == 0 &&
+        completion.descriptor.result_length != 0 &&
+        (open_flags & synchronous_write_flags()) != 0 &&
+        !handle->write_durable) {
+      auto synced = co_await filesystem_->sync(handle->inode);
+      if (!synced) {
+        fail(completion, error_number(synced.error()));
       }
     }
 

@@ -108,7 +108,7 @@ digraph orchfs_async_request_flow {
       label="KfsCoroutineCore\ncoroutine orchestration over\nretained C layout core + co_await",
       fillcolor="#dceeff"
     ];
-    journal [label="Foreground journal\ncommit after data durability\nif metadata changes", fillcolor="#f7f4ff"];
+    journal [label="Foreground journal\nmetadata commit awaited\nposix defers device flush", fillcolor="#f7f4ff"];
     migration [label="Migration\nindependent background work", fillcolor="#f7f4ff"];
 
     { rank=same; core; journal; migration; }

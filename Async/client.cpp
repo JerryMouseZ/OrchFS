@@ -1300,7 +1300,9 @@ Task<Result<File>> Client::open(std::string path, int flags,
     co_return Result<File>::failure(std::make_error_code(std::errc::io_error));
   }
   session_->add_handle();
-  co_return Result<File>::success(File(session_, handle));
+  co_return Result<File>::success(File(
+      session_, handle,
+      has_flag(reply.descriptor.flags, DescriptorFlag::write_durable)));
 }
 
 Task<Result<File>> Client::open_at(const Directory& directory,
@@ -1323,7 +1325,9 @@ Task<Result<File>> Client::open_at(const Directory& directory,
     co_return Result<File>::failure(std::make_error_code(std::errc::protocol_error));
   }
   session_->add_handle();
-  co_return Result<File>::success(File(session_, handle));
+  co_return Result<File>::success(File(
+      session_, handle,
+      has_flag(reply.descriptor.flags, DescriptorFlag::write_durable)));
 }
 
 Task<Result<Directory>> Client::open_directory(std::string path) {
@@ -1440,12 +1444,15 @@ bool Client::valid() const noexcept {
   return session_ && session_->available();
 }
 
-File::File(std::shared_ptr<Session> session, RemoteHandle handle) noexcept
-    : session_(std::move(session)), handle_(handle) {}
+File::File(std::shared_ptr<Session> session, RemoteHandle handle,
+           bool write_durable) noexcept
+    : session_(std::move(session)), handle_(handle),
+      write_durable_(write_durable) {}
 
 File::File(File&& other) noexcept
     : session_(std::move(other.session_)),
       handle_(std::exchange(other.handle_, kInvalidRemoteHandle)),
+      write_durable_(std::exchange(other.write_durable_, false)),
       offset_gate_(std::move(other.offset_gate_)) {}
 
 File& File::operator=(File&& other) noexcept {
@@ -1455,6 +1462,7 @@ File& File::operator=(File&& other) noexcept {
     }
     session_ = std::move(other.session_);
     handle_ = std::exchange(other.handle_, kInvalidRemoteHandle);
+    write_durable_ = std::exchange(other.write_durable_, false);
     offset_gate_ = std::move(other.offset_gate_);
   }
   return *this;
@@ -1767,12 +1775,19 @@ Task<Result<void>> File::sync() {
   if (!valid()) {
     co_return Result<void>::failure(Errc::invalid_handle);
   }
+  if (write_durable_) {
+    co_return Result<void>::success();
+  }
   RpcRequest request;
   request.handle = handle_;
   ORCHFS_TRY(reply, co_await session_->rpc(
       Opcode::sync, make_request(session_->max_payload(), request)));
   const auto error = status_error(reply.descriptor.status);
   co_return error ? Result<void>::failure(error) : Result<void>::success();
+}
+
+bool File::write_is_durable_on_completion() const noexcept {
+  return valid() && write_durable_;
 }
 
 Task<Result<int>> File::get_flags() {

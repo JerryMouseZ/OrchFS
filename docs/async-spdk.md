@@ -103,14 +103,35 @@ explicit PMEM and SSD phases:
 
 The PMEM and SSD branches in the figure are phases selected by a foreground
 file request's mapping and alignment plan; they are not both mandatory and the
-figure does not assert that they always run concurrently. A successful
-foreground write waits for every applicable phase: SSD I/O, if selected,
-reaches the configured completion/FUA/flush durability point; changed PMEM data
-or metadata is persisted on the worker that issued it; and a mapping or
-inode-size transaction, if needed, commits only after the corresponding data is
-durable. A stable overwrite that changes no mapping does not invent an empty
-journal transaction. The server publishes success only after all phases
-selected for that request have completed.
+figure does not assert that they always run concurrently. Core durability and
+device durability are separate settings. `ORCHFS_KFS_DURABILITY=posix` is the
+default when the variable is unset. A successful write waits for SSD command
+completion, persists PMEM stores on the inode owner, and awaits any mapping,
+buffer-metadata, or inode-size journal commit required to make the new state
+visible. It skips only the per-write device flush. The journal commit cannot be
+detached safely today: `RECORD_PMEM` is applied by commit, and abort restores
+live metadata and releases allocations. A stable overwrite that changes no
+mapping does not invent an empty journal transaction. If the effective device
+policy is `completion` on a controller without volatile write cache, or `fua`,
+the write has no deferred device work and is already durable. The server marks
+that capability in each open response so the client can avoid redundant sync
+RPCs.
+
+POSIX mode therefore has conservative data=writeback crash semantics before a
+durability fence. A mapping commit may reach the journal before SSD data has
+left a volatile device cache. A crash before a successful fence may
+consequently preserve, lose, or partially expose the write. `File::sync()`,
+POSIX `fsync`/`fdatasync`, and a successful non-empty `O_SYNC`/`O_DSYNC` write
+issue the device flush required by the effective device policy and persist
+PMEM. Success means the earlier committed metadata and corresponding data are
+durable; it does not retroactively make their pre-fence ordering data=ordered.
+
+`ORCHFS_KFS_DURABILITY=strict` preserves the former contract: each write waits
+for its selected SSD persistence action, inode-owner PMEM fence, and required
+journal commit before success. The two accepted values are exact; an empty or
+unknown explicit value fails KFS startup. POSIX close is intentionally cheaper
+than sync and does not flush the device. Orderly KFS shutdown performs the
+complete device/PMEM fence.
 
 The migration scheduler independently calls `KfsCoroutineCore::migrate()` on
 the same KFS Runtime, outside client SQ/CQ completion. It shares the core's
@@ -243,9 +264,12 @@ the layer it actually changes:
 
 All four use 64 KiB requests, total QD 64, the same four KFS CPUs, 64
 coroutines where the layer has coroutines, 16,384 timed operations, and five
-runs. The direct and E2E write samples overwrite fully allocated extents; each
-successful write already satisfies the configured durability policy, and the
-final filesystem sync is therefore only a barrier/API check. The runner records
+runs. The direct and E2E write samples overwrite fully allocated extents. In
+`strict` mode each successful write satisfies the configured persistence
+policy. In `posix` mode with an effective `flush` device policy, write success
+is only a visibility boundary and the final filesystem sync is the durability
+fence. Record the KFS mode with every sample and do not compare results across
+modes as if their completion boundaries were identical. The runner records
 every sample plus the five-run
 median for throughput, IOPS, and p99:
 
@@ -254,6 +278,7 @@ sudo -E env \
   ORCHFS_LAYERED_BENCHMARK_DESTRUCTIVE=ERASE_AND_REFORMAT \
   ORCHFS_SPDK_PCI_BDF='0000:BB:DD.F' \
   ORCHFS_SPDK_NSID='1' \
+  ORCHFS_KFS_DURABILITY='strict' \
   ORCHFS_ASYNC_BENCHMARK_SERVER_CPUS='1,3,5,7' \
   ORCHFS_ASYNC_BENCHMARK_CLIENT_CPUS='9,11,13,15' \
   scripts/async/run_layered_benchmark.sh
@@ -403,13 +428,15 @@ clean runtime shutdown drains those operations.
 The adapter preserves the original synchronous OrchFS operations that had a
 real backing implementation: descriptor and positioned I/O, `openat`, seek,
 truncate, metadata/statfs queries, directory iteration, namespace mutation,
-stdio cookies, `fsync`/`fdatasync`, and `sync_file_range`. Every successful
-write response waits for the durability phases selected by its data plan: any
-SSD persistence action, any inode-owner PMEM fence, and any required metadata
-journal commit. Consequently
-`fsync`/`fdatasync` validate the descriptor and return locally without a second
-SHM RPC; `O_SYNC` and `O_DSYNC` do not add another flush. The legacy
-wrapper's `link()` success-without-a-namespace-change and generic `fcntl()`
+stdio cookies, `fsync`/`fdatasync`, and `sync_file_range`. Open replies carry a
+negotiated durable-write capability. POSIX `fsync`/`fdatasync` use the local
+fast path when every successful write already completed its effective device,
+PMEM, and journal work; otherwise they send `File::sync()` for the required
+device/PMEM fence. A successful non-empty `O_SYNC` or `O_DSYNC` write follows
+the same rule on the server. Strict mode always advertises the capability; so
+does POSIX mode when the effective device policy is `completion` or `fua`.
+The legacy wrapper's `link()`
+success-without-a-namespace-change and generic `fcntl()`
 success-without-a-lock were stubs rather than supported semantics, so the
 async adapter reports `EOPNOTSUPP` instead of reproducing those false
 successes. The original wrapper's application-facing `mmap` hook was commented
@@ -435,13 +462,13 @@ stay with the selected owner, and SPDK creates no OrchFS service thread. The
 backend uses DMA bounce buffers
 for unaligned reads and read-modify-write, splits transfers at the configured
 maximum, retries transient queue pressure, and exposes a real NVMe flush for
-the selected write-durability policy and direct device callers. The native
-`File::sync()` path persists KFS PMEM state; the POSIX adapter's `fsync` does not
-issue a second RPC after a successful write. A physical LBA-range reservation
-spans the complete logical write, so overlapping RMW operations serialize while
-non-overlapping writes remain concurrent. Flush captures a global write fence
-and waits for every logical write accepted through that fence on every worker
-before issuing the namespace flush.
+the selected write-durability policy and direct device callers. Native
+`File::sync()` and adapter `fsync`/`fdatasync` use the negotiated fast path or
+the explicit KFS device/PMEM fence described above. A physical LBA-range
+reservation spans the complete logical write, so overlapping RMW operations
+serialize while non-overlapping writes remain concurrent. Flush captures a
+global write fence and waits for every logical write accepted through that
+fence on every worker before issuing the namespace flush.
 
 SSD write durability is selected once at startup. `auto` uses ordinary NVMe
 write completion only when Identify Controller reports that no volatile write
@@ -475,6 +502,7 @@ fence but does not replay an error that its caller already received.
 | `ORCHFS_CLIENT_CPU_LIST` | ordered, comma-separated LibFS Runtime CPUs; defaults to the high end of process affinity |
 | `ORCHFS_KFS_WORKERS` | authoritative KFS coroutine workers |
 | `ORCHFS_KFS_CPU_LIST` | ordered, comma-separated KFS Runtime CPUs; defaults to the low end of process affinity |
+| `ORCHFS_KFS_DURABILITY` | `posix` (default when unset) returns after visibility and uses explicit fences; `strict` preserves per-write persistence; explicit values must match exactly |
 | `ORCHFS_IPC_RING_CAPACITY` | descriptors per SQ/CQ lane |
 | `ORCHFS_IPC_DATA_SLOT_SIZE` | maximum payload bytes per descriptor; larger I/O is chunked |
 | `ORCHFS_SPDK_PCI_BDF` | required exact domain-qualified controller BDF; there is no device default |

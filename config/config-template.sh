@@ -19,6 +19,14 @@ export ORCHFS_KFS_WORKERS="16"
 # Keep this list disjoint from every colocated client list. Empty makes KFS
 # use CPUs from the low end of its inherited affinity mask.
 export ORCHFS_KFS_CPU_LIST=""
+# posix (default when unset) waits for the metadata commit needed for visibility
+# but defers any device flush required by the effective SSD policy.
+# fsync/fdatasync, O_SYNC/O_DSYNC, and shutdown complete that device/PMEM fence;
+# close is not a durability operation. Completion/FUA policies may leave no
+# deferred work. Before a required fence, a crash may preserve, lose, or
+# partially expose a write because committed metadata may precede SSD data.
+# strict preserves the prior per-write persistence and journal-wait behavior.
+export ORCHFS_KFS_DURABILITY="posix"
 # Zero interval disables the Runtime watchdog and all resume instrumentation.
 # When enabled, a stuck coroutine is diagnostic-only. Shutdown emits a full
 # worker/counter dump after its own timeout and may optionally abort afterward.

@@ -20,7 +20,7 @@
 | 异步版本 | 运行器启动时记录当前 `HEAD`；结果不能跨提交拼接 |
 | 随机种子 | `20260722` |
 | 比较对象 | `sync-fair`、`async-current`，不运行其他文件系统 |
-| 持久化 | async 的成功 `pwrite` 返回时已持久化；sync-fair 通过紧随其后的真实 `fsync()` 达到同一测量边界；async `fsync()` 仅做本地 descriptor 校验 |
+| 持久化 | 固定公平口径使用 async `strict`：成功 `pwrite` 返回时已持久化，open 返回的 capability 让后续 async `fsync()` 走本地快路；sync-fair 通过紧随其后的真实 `fsync()` 达到同一测量边界 |
 | page cache | 同步 SSD 读写使用 `O_DIRECT`；异步 SPDK 天然绕过内核 block page cache |
 | 重复次数 | 论文规模为至少 3 次，绘图使用算术平均；smoke 规模只用于验证流程，不能标为论文规模 |
 | 交替顺序 | 微基准逐 case、Filebench 逐 workload/thread、LevelDB 逐 phase 运行两版，并随 case/repeat 反转先后顺序 |
@@ -41,10 +41,16 @@ SPDK 访问同一控制器；切换驱动后必须重新确认设备身份，绝
 `/dev/nvmeXnY` 编号猜测设备。
 
 异步版通过 `--async-durability auto|completion|fua|flush` 选择 SSD 策略并写入
-manifest。`auto` 仅在控制器报告没有 volatile write cache 时采用 completion，
-否则使用 FUA；显式 `completion` 在存在 VWC 时会启动失败。因此不能为了得到更好
-数字在有易失缓存的设备上把 completion 当成持久化完成。当前 PM173X 的显式
-completion 运行通过，KFS 日志同时记录 effective policy 与 VWC bit。
+manifest。它与 KFS 核心的 `ORCHFS_KFS_DURABILITY=posix|strict` 正交。复现 runner
+读取外层环境变量、严格校验后显式传给 KFS；未设置时固定为 `strict`，并在每个
+`manifest.tsv` 记录 `async_kfs_durability`。D1 之前的历史结果虽没有这个字段，
+其逐写等待行为等价于当前 `strict`。因此历史/公平结果只能与 `strict` 新结果
+直接拼接；`posix` 必须显式选择、单独标注并放入独立结果目录。
+
+`auto` 仅在控制器报告没有 volatile write cache 时采用 completion，否则使用
+FUA；显式 `completion` 在存在 VWC 时会启动失败。因此不能为了得到更好数字在有
+易失缓存的设备上把 completion 当成持久化完成。当前 PM173X 的显式 completion
+运行通过，KFS 日志同时记录 effective policy 与 VWC bit。
 
 ## 规模档位
 
@@ -213,6 +219,11 @@ scripts/reproduction/run_gridgraph.py --scale smoke --repeats 1 \
 scripts/reproduction/summarize_trace.py benchmark-results/paper-reproduction-TIMESTAMP
 scripts/reproduction/plot_reproduction.py benchmark-results/paper-reproduction-TIMESTAMP
 ```
+
+上述命令在外层未设置 `ORCHFS_KFS_DURABILITY` 时都由 runner 注入 `strict`。若要
+单独测 D1 的 POSIX 可见性边界，必须显式运行例如
+`ORCHFS_KFS_DURABILITY=posix scripts/reproduction/run_leveldb_ycsb.py ...`，并以
+manifest 中的模式字段分组；不得把它当作同一持久化完成边界并入 strict 曲线。
 
 微基准发生硬件/API 失败时保留 failed 行并继续后续 case。基准程序默认拒绝
 小于 `1048576` 的普通 host fd，防止错误的绝对路径绕过 `LD_PRELOAD` 后把宿主
