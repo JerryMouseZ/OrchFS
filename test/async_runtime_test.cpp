@@ -10,6 +10,7 @@
 #include <chrono>
 #include <csignal>
 #include <coroutine>
+#include <cstdint>
 #include <cstdlib>
 #include <iostream>
 #include <mutex>
@@ -322,6 +323,27 @@ Task<std::size_t> externally_resumed_task(ExternalResume& resume) {
     co_return Runtime::current_worker();
 }
 
+Task<std::size_t> externally_resumed_yielding_task(
+    ExternalResume& resume, unsigned yield_count) {
+    co_await resume.wait();
+    const std::size_t worker = Runtime::current_worker();
+    for (unsigned yield = 0; yield < yield_count; ++yield) {
+        auto yielded = co_await Runtime::yield();
+        if (!yielded || Runtime::current_worker() != worker) {
+            co_return orchfs::async::detail::no_worker;
+        }
+    }
+    co_return worker;
+}
+
+Task<std::size_t> externally_resumed_signaling_task(
+    ExternalResume& resume, std::atomic<bool>& returning) {
+    co_await resume.wait();
+    returning.store(true, std::memory_order_release);
+    returning.notify_all();
+    co_return Runtime::current_worker();
+}
+
 Task<void> watchdog_blocking_task() {
     std::this_thread::sleep_for(5s);
     co_return;
@@ -443,6 +465,96 @@ struct RuntimePollProbe {
     }
 };
 
+struct DrainWakeProbe {
+    Runtime* runtime{};
+    ExternalResume* owner_local_external{};
+    std::atomic<bool> owner_local_armed{false};
+    std::atomic<bool> owner_local_attempted{false};
+    std::atomic<bool> owner_local_accepted{false};
+    std::atomic<bool> root_returning{false};
+    std::atomic<bool> hold_worker_one{false};
+    std::atomic<bool> worker_one_held{false};
+    std::atomic<bool> release_worker_one{false};
+    std::atomic<bool> worker_one_after_root{false};
+    std::atomic<bool> release_after_root{false};
+    std::atomic<bool> coordinator_gate_claimed{false};
+    std::atomic<bool> coordinator_held{false};
+    std::atomic<bool> release_coordinator{false};
+    std::atomic<std::int64_t> final_release_ns{0};
+    std::atomic<std::int64_t> coordinator_observed_ns{0};
+
+    static std::int64_t now_ns() noexcept {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(
+                   std::chrono::steady_clock::now().time_since_epoch())
+            .count();
+    }
+
+    static Runtime::PollState poll_coordinator(void* context) noexcept {
+        auto& probe = *static_cast<DrainWakeProbe*>(context);
+        if (!probe.root_returning.load(std::memory_order_acquire)) {
+            return Runtime::PollState::idle;
+        }
+        bool expected = false;
+        if (probe.coordinator_gate_claimed.compare_exchange_strong(
+                expected, true, std::memory_order_acq_rel)) {
+            probe.coordinator_held.store(true, std::memory_order_release);
+            probe.coordinator_held.notify_one();
+            while (!probe.release_coordinator.load(
+                std::memory_order_acquire)) {
+                probe.release_coordinator.wait(false,
+                                               std::memory_order_acquire);
+            }
+        }
+        if (probe.final_release_ns.load(std::memory_order_acquire) != 0) {
+            std::int64_t unset = 0;
+            probe.coordinator_observed_ns.compare_exchange_strong(
+                unset, now_ns(), std::memory_order_release,
+                std::memory_order_relaxed);
+            probe.coordinator_observed_ns.notify_one();
+        }
+        return Runtime::PollState::idle;
+    }
+
+    static Runtime::PollState poll_worker(void* context) noexcept {
+        auto& probe = *static_cast<DrainWakeProbe*>(context);
+        if (probe.owner_local_armed.load(std::memory_order_acquire) &&
+            !probe.owner_local_attempted.load(std::memory_order_acquire)) {
+            auto coroutine = probe.owner_local_external->take();
+            if (coroutine) {
+                probe.owner_local_accepted.store(
+                    probe.runtime->schedule(coroutine, 1),
+                    std::memory_order_release);
+                probe.owner_local_attempted.store(true,
+                                                  std::memory_order_release);
+                probe.owner_local_attempted.notify_one();
+                return Runtime::PollState::progress;
+            }
+        }
+        if (probe.hold_worker_one.load(std::memory_order_acquire) &&
+            !probe.release_worker_one.load(std::memory_order_acquire)) {
+            probe.worker_one_held.store(true, std::memory_order_release);
+            probe.worker_one_held.notify_one();
+            while (!probe.release_worker_one.load(
+                std::memory_order_acquire)) {
+                probe.release_worker_one.wait(false,
+                                              std::memory_order_acquire);
+            }
+        }
+        if (probe.root_returning.load(std::memory_order_acquire) &&
+            !probe.release_after_root.load(std::memory_order_acquire)) {
+            probe.worker_one_after_root.store(true,
+                                              std::memory_order_release);
+            probe.worker_one_after_root.notify_one();
+            while (!probe.release_after_root.load(
+                std::memory_order_acquire)) {
+                probe.release_after_root.wait(false,
+                                             std::memory_order_acquire);
+            }
+        }
+        return Runtime::PollState::idle;
+    }
+};
+
 void require_ok(Result<Result<void>> outer, std::string_view message) {
     check(static_cast<bool>(outer), message);
     auto inner = std::move(outer).value();
@@ -511,6 +623,150 @@ CapturedChild run_captured_child(Function&& function) {
     }
     ::close(stderr_pipe[0]);
     return result;
+}
+
+int targeted_runtime_wakeups_child() {
+    RuntimeOptions options;
+    options.worker_count = 2;
+    options.spin_before_park = 0;
+    auto created = Runtime::create(std::move(options));
+    check(static_cast<bool>(created), "targeted-wake runtime create");
+    auto runtime = std::move(created).value();
+
+    ExternalResume owner_local_external;
+    DrainWakeProbe probe{
+        .runtime = runtime.get(),
+        .owner_local_external = &owner_local_external,
+    };
+    auto coordinator_registered = runtime->register_poller(
+        0, DrainWakeProbe::poll_coordinator, &probe);
+    auto worker_registered =
+        runtime->register_poller(1, DrainWakeProbe::poll_worker, &probe);
+    check(coordinator_registered && worker_registered,
+          "targeted-wake poller registration");
+    auto coordinator_registration =
+        std::move(coordinator_registered).value();
+    auto worker_registration = std::move(worker_registered).value();
+
+    // The worker-1 poller resumes a root onto its own local FIFO. Completion
+    // proves that suppressing the owner-local self-wake cannot strand work.
+    auto owner_local_root =
+        runtime->submit(externally_resumed_task(owner_local_external));
+    check(static_cast<bool>(owner_local_root), "owner-local root submit");
+    wait_until([&] { return owner_local_external.ready(); },
+               "owner-local root suspension");
+    probe.owner_local_armed.store(true, std::memory_order_release);
+    check(runtime->notify(1), "owner-local poller notification");
+    auto owner_local_result = std::move(owner_local_root).value().join();
+    check(owner_local_result && owner_local_result.value() == 1 &&
+              probe.owner_local_attempted.load(std::memory_order_acquire) &&
+              probe.owner_local_accepted.load(std::memory_order_acquire),
+          "poller owner-local scheduling");
+
+    // Round robin now assigns this suspended root to worker 1. Queue its
+    // resume followed by a non-root item, then stop between their completions.
+    ExternalResume external;
+    auto controlled = runtime->submit(externally_resumed_signaling_task(
+        external, probe.root_returning));
+    check(static_cast<bool>(controlled), "drain-wake root submit");
+    wait_until([&] { return external.ready(); }, "drain-wake root suspension");
+    probe.hold_worker_one.store(true, std::memory_order_release);
+    check(runtime->notify(1), "drain-wake worker notification");
+    wait_until(
+        [&] { return probe.worker_one_held.load(std::memory_order_acquire); },
+        "drain-wake worker gate");
+
+    runtime->request_stop();
+    check(runtime->schedule(external.take(), 1) &&
+              runtime->schedule(std::noop_coroutine(), 1),
+          "drain-wake FIFO publication");
+    probe.release_worker_one.store(true, std::memory_order_release);
+    probe.release_worker_one.notify_one();
+    wait_until(
+        [&] {
+            return probe.worker_one_after_root.load(std::memory_order_acquire);
+        },
+        "drain-wake post-root gate");
+    wait_until(
+        [&] { return probe.coordinator_held.load(std::memory_order_acquire); },
+        "drain-wake coordinator gate");
+    auto controlled_result = std::move(controlled).value().join();
+    check(controlled_result && controlled_result.value() == 1,
+          "drain-wake root completion");
+
+    // Worker 0 now rejects scheduled_items == 1 and enters a fresh 10 ms
+    // futex wait. The final non-root item must wake it before that timeout.
+    probe.release_coordinator.store(true, std::memory_order_release);
+    probe.release_coordinator.notify_one();
+    std::this_thread::sleep_for(1ms);
+    const std::int64_t released_at = DrainWakeProbe::now_ns();
+    probe.final_release_ns.store(released_at, std::memory_order_release);
+    probe.release_after_root.store(true, std::memory_order_release);
+    probe.release_after_root.notify_one();
+    wait_until(
+        [&] {
+            return probe.coordinator_observed_ns.load(
+                       std::memory_order_acquire) != 0;
+        },
+        "drain-wake coordinator observation");
+    const std::int64_t wake_latency =
+        probe.coordinator_observed_ns.load(std::memory_order_acquire) -
+        released_at;
+    const auto prompt_limit =
+        std::chrono::duration_cast<std::chrono::nanoseconds>(5ms).count();
+    check(wake_latency >= 0 && wake_latency < prompt_limit,
+          "final scheduled item relied on futex timeout");
+    check(static_cast<bool>(runtime->join()), "drain-wake runtime join");
+    coordinator_registration.reset();
+    worker_registration.reset();
+    runtime.reset();
+
+    // Exercise the blocking-root completion path during shutdown as well as
+    // repeated owner-local yield requeueing with no self-wake.
+    RuntimeOptions blocking_options;
+    blocking_options.worker_count = 2;
+    blocking_options.spin_before_park = 0;
+    auto blocking_created = Runtime::create(std::move(blocking_options));
+    check(static_cast<bool>(blocking_created), "blocking-wake runtime create");
+    auto blocking_runtime = std::move(blocking_created).value();
+    auto primed = blocking_runtime->submit(answer_task());
+    check(static_cast<bool>(primed), "blocking-wake prime submit");
+    auto primed_result = std::move(primed).value().join();
+    check(primed_result && primed_result.value() == 42,
+          "blocking-wake prime completion");
+
+    ExternalResume blocking_external;
+    std::atomic<bool> blocking_done{false};
+    std::atomic<bool> blocking_ok{false};
+    std::thread caller([&] {
+        auto result = blocking_runtime->block_on(
+            externally_resumed_yielding_task(blocking_external, 64));
+        blocking_ok.store(result && result.value() == 1,
+                          std::memory_order_release);
+        blocking_done.store(true, std::memory_order_release);
+    });
+    wait_until([&] { return blocking_external.ready(); },
+               "blocking-wake root suspension");
+    blocking_runtime->request_stop();
+    std::this_thread::sleep_for(25ms);
+    check(blocking_runtime->schedule(blocking_external.take(), 1),
+          "blocking-wake completion schedule");
+    wait_until(
+        [&] { return blocking_done.load(std::memory_order_acquire); },
+        "blocking-wake completion");
+    caller.join();
+    check(blocking_ok.load(std::memory_order_acquire),
+          "blocking-wake result");
+    check(static_cast<bool>(blocking_runtime->join()),
+          "blocking-wake runtime join");
+    return 0;
+}
+
+void test_targeted_runtime_wakeups() {
+    const auto child = run_captured_child(targeted_runtime_wakeups_child);
+    check(!child.timed_out, "targeted-wake child timed out");
+    check(WIFEXITED(child.status) && WEXITSTATUS(child.status) == 0,
+          "targeted-wake child failed");
 }
 
 int normal_watchdog_child() {
@@ -642,6 +898,7 @@ int main() {
     static_assert(!std::is_copy_constructible_v<JoinHandle<int>>);
 
     test_mpsc_inbox();
+    test_targeted_runtime_wakeups();
     test_runtime_watchdog();
 
     const auto release_error =

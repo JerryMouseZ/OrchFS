@@ -536,6 +536,11 @@ struct Runtime::Impl {
         futex_wake(epoch, 1);
     }
 
+    void wake_drain_coordinator() noexcept {
+        // Worker 0 alone closes scheduling after shutdown drains.
+        wake_worker(0);
+    }
+
     void wake_all() noexcept {
         for (std::size_t worker_index = 0; worker_index < workers.size();
              ++worker_index) {
@@ -819,7 +824,6 @@ struct Runtime::Impl {
             // the external waiter owns the stack completion after that point.
             completed->destroy_blocking_root();
             pending_roots.fetch_sub(1, std::memory_order_acq_rel);
-            wake_all();
             completed->publish_blocking_ready();
         }
         blocking.clear();
@@ -920,7 +924,16 @@ struct Runtime::Impl {
                 tls_pin_depth = 0;
                 tls_owner = false;
                 publish_deferred_completions(worker_index);
-                scheduled_items.fetch_sub(1, std::memory_order_acq_rel);
+                const std::size_t previous_scheduled =
+                    scheduled_items.fetch_sub(1, std::memory_order_acq_rel);
+                if (previous_scheduled == 1 && worker_index != 0 &&
+                    stop_requested.load(std::memory_order_acquire)) {
+                    // Any work item can make a draining Runtime idle, including
+                    // externally scheduled non-root completions. Notify the
+                    // sole closer on the actual 1 -> 0 transition; a wake tied
+                    // only to root completion can arrive while work remains.
+                    wake_drain_coordinator();
+                }
                 continue;
             }
 
@@ -1170,6 +1183,7 @@ Result<void> Runtime::submit_root(
     impl_->root_submitters.fetch_add(1, std::memory_order_acq_rel);
     if (!impl_->accepting.load(std::memory_order_acquire)) {
         impl_->root_submitters.fetch_sub(1, std::memory_order_release);
+        impl_->wake_drain_coordinator();
         return Result<void>::failure(Errc::runtime_stopping);
     }
 
@@ -1181,6 +1195,7 @@ Result<void> Runtime::submit_root(
         }
     } catch (const std::bad_alloc&) {
         impl_->root_submitters.fetch_sub(1, std::memory_order_release);
+        impl_->wake_drain_coordinator();
         return Result<void>::failure(
             std::make_error_code(std::errc::not_enough_memory));
     } catch (...) {
@@ -1198,6 +1213,7 @@ Result<void> Runtime::submit_root(
             impl_->roots.erase(state.get());
         }
         impl_->pending_roots.fetch_sub(1, std::memory_order_release);
+        impl_->wake_drain_coordinator();
         return Result<void>::failure(Errc::runtime_stopping);
     }
     return Result<void>::success();
@@ -1208,6 +1224,7 @@ Result<void> Runtime::submit_blocking_root(
     impl_->root_submitters.fetch_add(1, std::memory_order_acq_rel);
     if (!impl_->accepting.load(std::memory_order_acquire)) {
         impl_->root_submitters.fetch_sub(1, std::memory_order_release);
+        impl_->wake_drain_coordinator();
         return Result<void>::failure(Errc::runtime_stopping);
     }
 
@@ -1218,7 +1235,7 @@ Result<void> Runtime::submit_blocking_root(
         impl_->workers.size();
     if (!schedule_internal(coroutine, worker, 0, false)) {
         impl_->pending_roots.fetch_sub(1, std::memory_order_release);
-        impl_->wake_all();
+        impl_->wake_drain_coordinator();
         return Result<void>::failure(Errc::runtime_stopping);
     }
     return Result<void>::success();
@@ -1431,7 +1448,7 @@ bool Runtime::schedule_internal(std::coroutine_handle<> coroutine,
         return false;
     }
 
-    if (tls_runtime == this && tls_worker == worker) {
+    if (owner_local) {
         if (target.local_tail != nullptr) {
             target.local_tail->next = node;
         } else {
@@ -1440,8 +1457,11 @@ bool Runtime::schedule_internal(std::coroutine_handle<> coroutine,
         target.local_tail = node;
     } else {
         target.inbox.push(*node);
+        impl_->wake_worker(worker);
     }
-    impl_->wake_worker(worker);
+    // The owner-local producer is the target worker itself. It will inspect
+    // its local queue again before any park, so a self-wake cannot affect
+    // progress and only leaves a stale futex epoch behind.
     return true;
 }
 
@@ -1491,7 +1511,6 @@ void Runtime::on_root_completed(detail::CompletionStateBase* state) noexcept {
     // final_suspend is still executing at this point.
     impl_->workers[tls_worker]->deferred_completed.push_back(state);
     impl_->pending_roots.fetch_sub(1, std::memory_order_acq_rel);
-    impl_->wake_all();
 }
 
 void Runtime::on_blocking_root_completed(
