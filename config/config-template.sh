@@ -19,6 +19,13 @@ export ORCHFS_KFS_WORKERS="16"
 # Keep this list disjoint from every colocated client list. Empty makes KFS
 # use CPUs from the low end of its inherited affinity mask.
 export ORCHFS_KFS_CPU_LIST=""
+# Zero interval disables the Runtime watchdog and all resume instrumentation.
+# When enabled, a stuck coroutine is diagnostic-only. Shutdown emits a full
+# worker/counter dump after its own timeout and may optionally abort afterward.
+export ORCHFS_KFS_WATCHDOG_INTERVAL_MS="0"
+export ORCHFS_KFS_WATCHDOG_STALL_TIMEOUT_MS="30000"
+export ORCHFS_KFS_WATCHDOG_SHUTDOWN_TIMEOUT_MS="30000"
+export ORCHFS_KFS_WATCHDOG_ABORT_ON_SHUTDOWN="0"
 export ORCHFS_IPC_RING_CAPACITY="64"
 export ORCHFS_IPC_DATA_SLOT_SIZE="1048576"
 

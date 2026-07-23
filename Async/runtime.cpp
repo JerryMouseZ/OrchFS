@@ -6,6 +6,8 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <cstdio>
+#include <cstdlib>
 #include <deque>
 #include <immintrin.h>
 #include <new>
@@ -179,6 +181,22 @@ void futex_wait_for(std::atomic<std::uint32_t>& epoch,
                     FUTEX_WAIT_PRIVATE, observed, &timeout, nullptr, 0);
 }
 
+void futex_wait_for(std::atomic<std::uint32_t>& epoch,
+                    std::uint32_t observed,
+                    std::chrono::milliseconds duration) noexcept {
+    static_assert(std::atomic<std::uint32_t>::is_always_lock_free);
+    const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(
+        duration);
+    const auto nanoseconds = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        duration - seconds);
+    const struct timespec timeout {
+        .tv_sec = static_cast<time_t>(seconds.count()),
+        .tv_nsec = static_cast<long>(nanoseconds.count()),
+    };
+    (void)::syscall(SYS_futex, reinterpret_cast<std::uint32_t*>(&epoch),
+                    FUTEX_WAIT_PRIVATE, observed, &timeout, nullptr, 0);
+}
+
 } // namespace
 
 struct Runtime::PollRegistration::State {
@@ -186,6 +204,11 @@ struct Runtime::PollRegistration::State {
 
     struct Quiescence {
         std::atomic<std::uint64_t> poll_epoch{0};
+        // Written only around coroutine.resume() when the watchdog is enabled.
+        // This keeps the default hot path unchanged while allowing a watchdog
+        // report to distinguish a parked worker from a stuck coroutine.
+        std::atomic<void*> active_coroutine{nullptr};
+        std::atomic<pid_t> thread_id{0};
         std::atomic<bool> exited{false};
         std::atomic<std::uint32_t> wake_epoch{0};
     };
@@ -503,6 +526,10 @@ struct Runtime::Impl {
     std::atomic<bool> abort_start{false};
     std::atomic<bool> join_started{false};
 
+    std::thread watchdog_thread;
+    std::atomic<bool> watchdog_stop{false};
+    std::atomic<std::uint32_t> watchdog_wake_epoch{0};
+
     void wake_worker(std::size_t worker_index) noexcept {
         auto& epoch = workers[worker_index]->quiescence->wake_epoch;
         epoch.fetch_add(1, std::memory_order_release);
@@ -513,6 +540,190 @@ struct Runtime::Impl {
         for (std::size_t worker_index = 0; worker_index < workers.size();
              ++worker_index) {
             wake_worker(worker_index);
+        }
+    }
+
+    [[nodiscard]] bool watchdog_enabled() const noexcept {
+        return options.watchdog_interval.count() != 0;
+    }
+
+    void request_watchdog_stop() noexcept {
+        watchdog_stop.store(true, std::memory_order_release);
+        watchdog_wake_epoch.fetch_add(1, std::memory_order_release);
+        futex_wake(watchdog_wake_epoch, 1);
+    }
+
+    void emit_watchdog_diagnostic(
+        const char* reason, std::chrono::milliseconds observed,
+        std::chrono::steady_clock::time_point now,
+        const std::vector<std::chrono::steady_clock::time_point>&
+            last_epoch_change) noexcept {
+        const std::size_t scheduled =
+            scheduled_items.load(std::memory_order_acquire);
+        const std::size_t pending =
+            pending_roots.load(std::memory_order_acquire);
+        const std::size_t submitters =
+            root_submitters.load(std::memory_order_acquire);
+        std::fprintf(
+            stderr,
+            "orchfs runtime watchdog: reason=%s observed_ms=%lld "
+            "scheduled_items=%zu pending_roots=%zu root_submitters=%zu "
+            "stop_requested=%d\n",
+            reason, static_cast<long long>(observed.count()), scheduled,
+            pending, submitters,
+            stop_requested.load(std::memory_order_acquire) ? 1 : 0);
+        for (std::size_t index = 0; index < workers.size(); ++index) {
+            const auto& quiescence = workers[index]->quiescence;
+            void* const active =
+                quiescence->active_coroutine.load(std::memory_order_acquire);
+            const std::uint64_t epoch =
+                quiescence->poll_epoch.load(std::memory_order_acquire);
+            const auto stalled_for = std::chrono::duration_cast<
+                std::chrono::milliseconds>(now - last_epoch_change[index]);
+            std::fprintf(
+                stderr,
+                "orchfs runtime watchdog: worker=%zu cpu=%u tid=%d "
+                "poll_epoch=%llu epoch_stalled_ms=%lld resume_active=%d "
+                "coroutine=%p exited=%d\n",
+                index, cpus[index],
+                static_cast<int>(quiescence->thread_id.load(
+                    std::memory_order_acquire)),
+                static_cast<unsigned long long>(epoch),
+                static_cast<long long>(stalled_for.count()),
+                active != nullptr ? 1 : 0, active,
+                quiescence->exited.load(std::memory_order_acquire) ? 1 : 0);
+        }
+        std::fflush(stderr);
+    }
+
+    void watchdog_loop() noexcept {
+        using Clock = std::chrono::steady_clock;
+        try {
+            const auto initial = Clock::now();
+            std::vector<std::uint64_t> last_epochs(workers.size());
+            std::vector<Clock::time_point> last_epoch_change(
+                workers.size(), initial);
+            for (std::size_t index = 0; index < workers.size(); ++index) {
+                last_epochs[index] = workers[index]->quiescence->poll_epoch.load(
+                    std::memory_order_acquire);
+            }
+
+            auto last_any_progress = initial;
+            Clock::time_point shutdown_started{};
+            bool shutdown_waiting = false;
+            bool stall_reported = false;
+            bool shutdown_reported = false;
+
+            while (!watchdog_stop.load(std::memory_order_acquire)) {
+                const std::uint32_t observed =
+                    watchdog_wake_epoch.load(std::memory_order_acquire);
+                if (!watchdog_stop.load(std::memory_order_acquire)) {
+                    futex_wait_for(watchdog_wake_epoch, observed,
+                                   options.watchdog_interval);
+                }
+                if (watchdog_stop.load(std::memory_order_acquire)) {
+                    break;
+                }
+
+                const auto now = Clock::now();
+                bool any_progress = false;
+                for (std::size_t index = 0; index < workers.size(); ++index) {
+                    // Acquire the resume marker first. If it is non-null, its
+                    // release store followed the poll-epoch publication that
+                    // immediately precedes coroutine.resume().
+                    (void)workers[index]->quiescence->active_coroutine.load(
+                        std::memory_order_acquire);
+                    const std::uint64_t epoch =
+                        workers[index]->quiescence->poll_epoch.load(
+                            std::memory_order_acquire);
+                    if (epoch != last_epochs[index]) {
+                        last_epochs[index] = epoch;
+                        last_epoch_change[index] = now;
+                        any_progress = true;
+                    }
+                }
+
+                const std::size_t scheduled =
+                    scheduled_items.load(std::memory_order_acquire);
+                if (scheduled == 0) {
+                    last_any_progress = now;
+                    stall_reported = false;
+                } else if (any_progress) {
+                    last_any_progress = now;
+                }
+
+                bool worker_stalled = false;
+                auto worker_stalled_since = now;
+                if (scheduled != 0) {
+                    for (std::size_t index = 0; index < workers.size();
+                         ++index) {
+                        if (workers[index]
+                                    ->quiescence->active_coroutine.load(
+                                        std::memory_order_acquire) != nullptr &&
+                            now - last_epoch_change[index] >=
+                                options.watchdog_stall_timeout) {
+                            worker_stalled = true;
+                            worker_stalled_since = std::min(
+                                worker_stalled_since,
+                                last_epoch_change[index]);
+                        }
+                    }
+                }
+                const bool scheduler_stalled =
+                    scheduled != 0 &&
+                    now - last_any_progress >= options.watchdog_stall_timeout;
+                if ((worker_stalled || scheduler_stalled) && !stall_reported) {
+                    const auto observed = std::chrono::duration_cast<
+                        std::chrono::milliseconds>(
+                        worker_stalled
+                            ? now - worker_stalled_since
+                            : now - last_any_progress);
+                    emit_watchdog_diagnostic(
+                        worker_stalled ? "worker-stall" : "scheduler-stall",
+                        observed, now, last_epoch_change);
+                    stall_reported = true;
+                } else if (!worker_stalled && !scheduler_stalled) {
+                    stall_reported = false;
+                }
+
+                const bool drain_pending =
+                    stop_requested.load(std::memory_order_acquire) &&
+                    std::any_of(workers.begin(), workers.end(),
+                                [](const auto& worker) {
+                                    return !worker->quiescence->exited.load(
+                                        std::memory_order_acquire);
+                                });
+                if (!drain_pending) {
+                    shutdown_waiting = false;
+                    shutdown_reported = false;
+                } else {
+                    if (!shutdown_waiting) {
+                        shutdown_started = now;
+                        shutdown_waiting = true;
+                    }
+                    if (options.watchdog_shutdown_timeout.count() != 0 &&
+                        now - shutdown_started >=
+                            options.watchdog_shutdown_timeout &&
+                        !shutdown_reported) {
+                        const auto observed = std::chrono::duration_cast<
+                            std::chrono::milliseconds>(now - shutdown_started);
+                        emit_watchdog_diagnostic(
+                            "shutdown-drain-timeout", observed, now,
+                            last_epoch_change);
+                        shutdown_reported = true;
+                        if (options.watchdog_abort_on_shutdown_timeout) {
+                            std::abort();
+                        }
+                    }
+                }
+            }
+        } catch (const std::bad_alloc&) {
+            std::fprintf(stderr,
+                         "orchfs runtime watchdog: disabled after allocation "
+                         "failure\n");
+            std::fflush(stderr);
+        } catch (...) {
+            std::terminate();
         }
     }
 
@@ -655,7 +866,11 @@ struct Runtime::Impl {
             generations.end());
     }
 
+    template <bool MonitorResumes>
     void worker_loop(std::size_t worker_index) noexcept {
+        workers[worker_index]->quiescence->thread_id.store(
+            static_cast<pid_t>(::syscall(SYS_gettid)),
+            std::memory_order_release);
         while (!start_gate.load(std::memory_order_acquire)) {
             start_gate.wait(false, std::memory_order_acquire);
         }
@@ -692,7 +907,15 @@ struct Runtime::Impl {
                 tls_worker = worker_index;
                 tls_pin_depth = item.pin_depth;
                 tls_owner = item.owner;
+                if constexpr (MonitorResumes) {
+                    worker.quiescence->active_coroutine.store(
+                        item.coroutine.address(), std::memory_order_release);
+                }
                 item.coroutine.resume();
+                if constexpr (MonitorResumes) {
+                    worker.quiescence->active_coroutine.store(
+                        nullptr, std::memory_order_release);
+                }
                 tls_worker = worker_index;
                 tls_pin_depth = 0;
                 tls_owner = false;
@@ -746,6 +969,18 @@ Runtime::Runtime(std::unique_ptr<Impl> impl) noexcept
 Result<std::unique_ptr<Runtime::Impl>> Runtime::make_impl(
     RuntimeOptions options) {
     try {
+        if (options.watchdog_interval.count() < 0 ||
+            options.watchdog_stall_timeout.count() < 0 ||
+            options.watchdog_shutdown_timeout.count() < 0 ||
+            (options.watchdog_interval.count() != 0 &&
+             options.watchdog_stall_timeout.count() == 0) ||
+            (options.watchdog_abort_on_shutdown_timeout &&
+             (options.watchdog_interval.count() == 0 ||
+              options.watchdog_shutdown_timeout.count() == 0))) {
+            return Result<std::unique_ptr<Impl>>::failure(
+                std::make_error_code(std::errc::invalid_argument));
+        }
+
         std::vector<unsigned> available = current_affinity();
         if (available.empty()) {
             return Result<std::unique_ptr<Impl>>::failure(
@@ -866,8 +1101,13 @@ Result<void> Runtime::start() noexcept {
 
     try {
         for (std::size_t i = 0; i < impl_->workers.size(); ++i) {
-            impl_->workers[i]->thread =
-                std::thread([this, i] { impl_->worker_loop(i); });
+            if (impl_->watchdog_enabled()) {
+                impl_->workers[i]->thread = std::thread(
+                    [this, i] { impl_->worker_loop<true>(i); });
+            } else {
+                impl_->workers[i]->thread = std::thread(
+                    [this, i] { impl_->worker_loop<false>(i); });
+            }
 
             cpu_set_t mask;
             CPU_ZERO(&mask);
@@ -878,6 +1118,10 @@ Result<void> Runtime::start() noexcept {
                 start_error = pthread_error(error);
                 break;
             }
+        }
+        if (!start_error && impl_->watchdog_enabled()) {
+            impl_->watchdog_thread =
+                std::thread([this] { impl_->watchdog_loop(); });
         }
     } catch (const std::system_error& error) {
         start_error = error.code();
@@ -891,6 +1135,10 @@ Result<void> Runtime::start() noexcept {
     impl_->start_gate.notify_all();
 
     if (start_error) {
+        impl_->request_watchdog_stop();
+        if (impl_->watchdog_thread.joinable()) {
+            impl_->watchdog_thread.join();
+        }
         for (auto& worker : impl_->workers) {
             if (worker->thread.joinable()) {
                 worker->thread.join();
@@ -980,6 +1228,8 @@ void Runtime::request_stop() noexcept {
     impl_->accepting.store(false, std::memory_order_release);
     impl_->stop_requested.store(true, std::memory_order_release);
     impl_->wake_all();
+    impl_->watchdog_wake_epoch.fetch_add(1, std::memory_order_release);
+    futex_wake(impl_->watchdog_wake_epoch, 1);
 }
 
 Result<void> Runtime::join() noexcept {
@@ -1005,6 +1255,10 @@ Result<void> Runtime::join() noexcept {
         if (worker->thread.joinable()) {
             worker->thread.join();
         }
+    }
+    impl_->request_watchdog_stop();
+    if (impl_->watchdog_thread.joinable()) {
+        impl_->watchdog_thread.join();
     }
     impl_->running.store(false, std::memory_order_release);
     impl_->joined.store(true, std::memory_order_release);

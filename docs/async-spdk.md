@@ -361,7 +361,11 @@ sudo /opt/orchfs/spdk/scripts/setup.sh reset
 
 ## Runtime and buffer contract
 
-The coroutine runtime is cooperative and intentionally has **no watchdog**.
+The coroutine runtime is cooperative. Its watchdog is disabled by default, so
+the ordinary worker loop has no resume instrumentation. Operators may enable
+the separate sampling thread with `ORCHFS_KFS_WATCHDOG_INTERVAL_MS`; it reports
+a coroutine resume or shutdown drain that exceeds the configured deadline and
+may optionally abort after a shutdown-timeout diagnostic.
 A runtime worker may do bounded CPU work, submit nonblocking IPC/SPDK work, and
 suspend. It must not call a blocking syscall, sleep, wait on a condition
 variable, perform synchronous device I/O, or hold an OS mutex across a

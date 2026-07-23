@@ -2,6 +2,7 @@
 
 #include "orchfs/async/task.hpp"
 
+#include <chrono>
 #include <coroutine>
 #include <cstddef>
 #include <cstdint>
@@ -30,6 +31,20 @@ struct RuntimeOptions {
     // Observe this many completed calls before enabling adaptive spinning.
     // A deeper queue seen during the warmup permanently selects the sleep path.
     std::size_t blocking_spin_warmup{64};
+    // Zero selects an uninstrumented worker-loop specialization and does not
+    // start a watchdog thread. When enabled, workers publish a resume marker
+    // and a separate watchdog thread only samples atomics.
+    std::chrono::milliseconds watchdog_interval{0};
+    // Report a worker that remains inside one coroutine resume, or a scheduler
+    // with queued work and no advancing worker poll epoch, for this long.
+    std::chrono::milliseconds watchdog_stall_timeout{30'000};
+    // After request_stop(), report a Runtime that has not drained within this
+    // timeout. Zero disables the shutdown deadline while retaining stall
+    // diagnostics.
+    std::chrono::milliseconds watchdog_shutdown_timeout{30'000};
+    // Abort after emitting the shutdown-drain diagnostic. Runtime stalls are
+    // otherwise diagnostic-only so a live process can still be inspected.
+    bool watchdog_abort_on_shutdown_timeout{false};
     std::function<void(std::error_code)> on_unobserved_error;
 };
 

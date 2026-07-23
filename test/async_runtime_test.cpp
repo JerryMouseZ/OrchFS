@@ -6,7 +6,9 @@
 
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
+#include <csignal>
 #include <coroutine>
 #include <cstdlib>
 #include <iostream>
@@ -20,6 +22,7 @@
 #include <pthread.h>
 #include <sched.h>
 #include <sys/wait.h>
+#include <sys/resource.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -319,6 +322,11 @@ Task<std::size_t> externally_resumed_task(ExternalResume& resume) {
     co_return Runtime::current_worker();
 }
 
+Task<void> watchdog_blocking_task() {
+    std::this_thread::sleep_for(5s);
+    co_return;
+}
+
 Task<Result<orchfs::async::RangePermit>> acquire_in_nested_task(
     RangeArbiter& arbiter) {
     auto acquired = co_await arbiter.acquire(0, 1, RangeMode::write);
@@ -441,6 +449,164 @@ void require_ok(Result<Result<void>> outer, std::string_view message) {
     check(static_cast<bool>(inner), message);
 }
 
+struct CapturedChild {
+    int status{};
+    bool timed_out{};
+    std::string stderr_output;
+};
+
+template <typename Function>
+CapturedChild run_captured_child(Function&& function) {
+    int stderr_pipe[2];
+    check(::pipe(stderr_pipe) == 0, "watchdog capture pipe");
+    const pid_t child = ::fork();
+    check(child >= 0, "watchdog capture fork");
+    if (child == 0) {
+        ::close(stderr_pipe[0]);
+        if (::dup2(stderr_pipe[1], STDERR_FILENO) < 0) {
+            _exit(110);
+        }
+        ::close(stderr_pipe[1]);
+        const rlimit no_core{.rlim_cur = 0, .rlim_max = 0};
+        (void)::setrlimit(RLIMIT_CORE, &no_core);
+        _exit(function());
+    }
+
+    ::close(stderr_pipe[1]);
+    CapturedChild result;
+    const auto deadline = std::chrono::steady_clock::now() + 2s;
+    for (;;) {
+        const pid_t waited = ::waitpid(child, &result.status, WNOHANG);
+        if (waited == child) {
+            break;
+        }
+        if (waited < 0 && errno != EINTR) {
+            ::close(stderr_pipe[0]);
+            fail("watchdog child wait");
+        }
+        if (std::chrono::steady_clock::now() >= deadline) {
+            result.timed_out = true;
+            (void)::kill(child, SIGKILL);
+            while (::waitpid(child, &result.status, 0) < 0 && errno == EINTR) {
+            }
+            break;
+        }
+        std::this_thread::sleep_for(5ms);
+    }
+
+    std::array<char, 1024> buffer{};
+    for (;;) {
+        const ssize_t count =
+            ::read(stderr_pipe[0], buffer.data(), buffer.size());
+        if (count > 0) {
+            result.stderr_output.append(buffer.data(),
+                                        static_cast<std::size_t>(count));
+            continue;
+        }
+        if (count < 0 && errno == EINTR) {
+            continue;
+        }
+        check(count == 0, "watchdog stderr read");
+        break;
+    }
+    ::close(stderr_pipe[0]);
+    return result;
+}
+
+int normal_watchdog_child() {
+    RuntimeOptions options;
+    options.worker_count = 1;
+    options.spin_before_park = 0;
+    options.watchdog_interval = 5ms;
+    options.watchdog_stall_timeout = 25ms;
+    options.watchdog_shutdown_timeout = 50ms;
+    options.watchdog_abort_on_shutdown_timeout = true;
+    auto created = Runtime::create(std::move(options));
+    if (!created) {
+        return 120;
+    }
+    auto runtime = std::move(created).value();
+    ExternalResume external;
+    auto submitted = runtime->submit(externally_resumed_task(external));
+    if (!submitted) {
+        return 121;
+    }
+    const auto deadline = std::chrono::steady_clock::now() + 1s;
+    while (!external.ready()) {
+        if (std::chrono::steady_clock::now() >= deadline) {
+            return 122;
+        }
+        std::this_thread::sleep_for(1ms);
+    }
+
+    // pending_roots stays nonzero while every poll_epoch is parked. With no
+    // scheduled work this is healthy and must not be diagnosed as a stall.
+    std::this_thread::sleep_for(100ms);
+    if (!runtime->schedule(external.take(), 0)) {
+        return 123;
+    }
+    auto joined_root = std::move(submitted).value().join();
+    if (!joined_root || joined_root.value() != 0) {
+        return 124;
+    }
+    runtime->request_stop();
+    if (!runtime->join()) {
+        return 125;
+    }
+    return 0;
+}
+
+int stalled_watchdog_child() {
+    RuntimeOptions options;
+    options.worker_count = 1;
+    options.spin_before_park = 0;
+    options.watchdog_interval = 5ms;
+    options.watchdog_stall_timeout = 25ms;
+    options.watchdog_shutdown_timeout = 75ms;
+    options.watchdog_abort_on_shutdown_timeout = true;
+    auto created = Runtime::create(std::move(options));
+    if (!created) {
+        return 130;
+    }
+    auto runtime = std::move(created).value();
+    auto submitted = runtime->submit(watchdog_blocking_task());
+    if (!submitted) {
+        return 131;
+    }
+    runtime->request_stop();
+    (void)runtime->join();
+    return 132;
+}
+
+void test_runtime_watchdog() {
+    const auto healthy = run_captured_child(normal_watchdog_child);
+    check(!healthy.timed_out, "healthy watchdog child timed out");
+    check(WIFEXITED(healthy.status) && WEXITSTATUS(healthy.status) == 0,
+          "healthy watchdog child failed");
+    check(healthy.stderr_output.find("orchfs runtime watchdog") ==
+              std::string::npos,
+          "watchdog false positive for suspended root");
+
+    const auto stalled = run_captured_child(stalled_watchdog_child);
+    check(!stalled.timed_out, "stalled watchdog child timed out");
+    check(WIFSIGNALED(stalled.status) && WTERMSIG(stalled.status) == SIGABRT,
+          "shutdown watchdog did not abort");
+    check(stalled.stderr_output.find("reason=worker-stall") !=
+              std::string::npos,
+          "watchdog omitted worker stall diagnostic");
+    check(stalled.stderr_output.find("reason=shutdown-drain-timeout") !=
+              std::string::npos,
+          "watchdog omitted shutdown drain diagnostic");
+    check(stalled.stderr_output.find("worker=0") != std::string::npos &&
+              stalled.stderr_output.find("resume_active=1") !=
+                  std::string::npos &&
+              stalled.stderr_output.find("scheduled_items=1") !=
+                  std::string::npos &&
+              stalled.stderr_output.find("pending_roots=1") !=
+                  std::string::npos,
+          "watchdog diagnostic omitted stuck worker state");
+}
+
 } // namespace
 
 int main() {
@@ -476,6 +642,7 @@ int main() {
     static_assert(!std::is_copy_constructible_v<JoinHandle<int>>);
 
     test_mpsc_inbox();
+    test_runtime_watchdog();
 
     const auto release_error =
         std::make_error_code(std::errc::operation_canceled);

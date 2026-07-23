@@ -16,6 +16,7 @@ extern "C" {
 #include <atomic>
 #include <cerrno>
 #include <charconv>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -233,6 +234,40 @@ int orchfs_async_runtime_start(void) {
                 return to_errno(cpu_error);
             }
         }
+
+        using WatchdogRep = std::chrono::milliseconds::rep;
+        WatchdogRep watchdog_interval_ms =
+            runtime_options.watchdog_interval.count();
+        WatchdogRep watchdog_stall_timeout_ms =
+            runtime_options.watchdog_stall_timeout.count();
+        WatchdogRep watchdog_shutdown_timeout_ms =
+            runtime_options.watchdog_shutdown_timeout.count();
+        unsigned watchdog_abort_on_shutdown =
+            runtime_options.watchdog_abort_on_shutdown_timeout ? 1U : 0U;
+        const WatchdogRep watchdog_max =
+            std::numeric_limits<WatchdogRep>::max();
+        if ((error = parse_integer("ORCHFS_KFS_WATCHDOG_INTERVAL_MS",
+                                   WatchdogRep{0}, watchdog_max,
+                                   watchdog_interval_ms)) != 0 ||
+            (error = parse_integer("ORCHFS_KFS_WATCHDOG_STALL_TIMEOUT_MS",
+                                   WatchdogRep{0}, watchdog_max,
+                                   watchdog_stall_timeout_ms)) != 0 ||
+            (error = parse_integer(
+                 "ORCHFS_KFS_WATCHDOG_SHUTDOWN_TIMEOUT_MS", WatchdogRep{0},
+                 watchdog_max, watchdog_shutdown_timeout_ms)) != 0 ||
+            (error = parse_integer(
+                 "ORCHFS_KFS_WATCHDOG_ABORT_ON_SHUTDOWN", 0U, 1U,
+                 watchdog_abort_on_shutdown)) != 0) {
+            return error;
+        }
+        runtime_options.watchdog_interval =
+            std::chrono::milliseconds(watchdog_interval_ms);
+        runtime_options.watchdog_stall_timeout =
+            std::chrono::milliseconds(watchdog_stall_timeout_ms);
+        runtime_options.watchdog_shutdown_timeout =
+            std::chrono::milliseconds(watchdog_shutdown_timeout_ms);
+        runtime_options.watchdog_abort_on_shutdown_timeout =
+            watchdog_abort_on_shutdown != 0;
         auto runtime_result =
             orchfs::async::Runtime::create(std::move(runtime_options));
         if (!runtime_result) {
