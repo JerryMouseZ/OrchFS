@@ -3002,15 +3002,7 @@ Task<Result<void>> KfsCoroutineCore::sync(InodeNumber inode) {
   ORCHFS_TRY(range, impl_->range_for(inode));
   ORCHFS_TRY(permit, co_await range->acquire(
       0, kWholeFile, RangeMode::write));
-  Result<void> result = Result<void>::success();
-  if (impl_->strict_durability()) {
-    const int metadata_error = orchfs_core_persist_pmem();
-    if (metadata_error != 0) {
-      result = errno_failure<void>(metadata_error);
-    }
-  } else {
-    result = co_await impl_->durability_fence();
-  }
+  Result<void> result = co_await impl_->durability_fence();
   auto released = co_await permit.release();
   detail::fold_range_lock_release(result, released);
   trace.finish(0, result ? std::error_code{} : result.error());
