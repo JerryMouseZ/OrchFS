@@ -109,6 +109,7 @@ std::atomic<std::size_t> active_legacy_handles{0};
 std::atomic<bool> delayed_adapter_concurrency_once{false};
 std::atomic<bool> delayed_adapter_directory_shutdown_once{false};
 std::atomic<bool> delayed_direct_async_multiplex_once{false};
+std::atomic<bool> delayed_preferred_lane_direct_once{false};
 
 // Opt-in integration benchmark. It measures the coroutine Runtime, shared-memory
 // RPC, server dispatch, and blocking-adapter path against /tmp; it is not an
@@ -241,6 +242,24 @@ void delay_adapter_lifecycle_race(int fd) {
     // threads to enter the adapter. This makes the concurrency assertion
     // deterministic even on the in-memory host test double.
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    return;
+  }
+  if (file_path_starts_with(fd, "/preferred-lane-direct-") &&
+      !delayed_preferred_lane_direct_once.exchange(
+          true, std::memory_order_acq_rel)) {
+    const std::string marker_path =
+        root_path + "/.preferred-lane-direct-active";
+    const int marker = ::open(marker_path.c_str(),
+                              O_CREAT | O_WRONLY | O_CLOEXEC, 0600);
+    if (marker >= 0) {
+      (void)::close(marker);
+    }
+    const std::string release_path =
+        root_path + "/.preferred-lane-direct-release";
+    for (int retry = 0;
+         retry < 5000 && ::access(release_path.c_str(), F_OK) != 0; ++retry) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
     return;
   }
   const char* marker_name = nullptr;
@@ -2526,6 +2545,303 @@ int run_benchmark_client(const std::string& endpoint, std::size_t run_index) {
   }
 }
 
+struct PreferredLaneFixture {
+  std::string path;
+  std::uint64_t inode{};
+};
+
+PreferredLaneFixture make_preferred_lane_fixture(
+    orchfs::async::Runtime& server_runtime, std::string_view prefix,
+    std::size_t required_owner) {
+  for (std::size_t attempt = 0; attempt < 256; ++attempt) {
+    const std::string path = "/" + std::string(prefix) + "-" +
+                             std::to_string(attempt);
+    const std::string local_path = root_path + path;
+    const int fd = ::open(local_path.c_str(),
+                          O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0644);
+    require(fd >= 0, "preferred-lane fixture creation failed");
+    struct stat value {};
+    require(::fstat(fd, &value) == 0 && ::close(fd) == 0,
+            "preferred-lane fixture stat failed");
+    const auto inode = static_cast<std::uint64_t>(value.st_ino);
+    if (server_runtime.owner_for(inode) == required_owner) {
+      return {.path = path, .inode = inode};
+    }
+    require(::unlink(local_path.c_str()) == 0,
+            "preferred-lane fixture retry cleanup failed");
+  }
+  throw std::runtime_error(
+      "could not create a fixture on the requested server owner class");
+}
+
+int run_preferred_lane_client(const std::string& endpoint,
+                              const std::string& path,
+                              std::string_view mode) {
+  try {
+    require(mode == "aligned" || mode == "direct" || mode == "fallback",
+            "invalid preferred-lane client mode");
+    for (int retry = 0; retry < 200 && ::access(endpoint.c_str(), F_OK) != 0;
+         ++retry) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    require(::access(endpoint.c_str(), F_OK) == 0,
+            "preferred-lane client timed out waiting for server");
+
+    orchfs::async::RuntimeOptions runtime_options;
+    runtime_options.worker_count = mode == "fallback" ? 1 : 2;
+    auto created = orchfs::async::Runtime::create(std::move(runtime_options));
+    require(static_cast<bool>(created),
+            "preferred-lane client Runtime::create failed");
+    auto runtime = std::move(created).value();
+    orchfs::async::ClientOptions options;
+    options.endpoint = endpoint;
+    options.lane_count = mode == "fallback" ? 1 : 3;
+    options.ring_capacity = 8;
+    options.data_slot_size = 4096;
+    auto client = run(
+        *runtime, orchfs::async::Client::connect(*runtime, options));
+    auto original = run(*runtime, client.open(path, O_RDWR | O_TRUNC));
+    orchfs::async::File file = std::move(original);
+
+    if (mode == "aligned") {
+      const std::array<std::byte, 4> value{
+          std::byte{'l'}, std::byte{'a'}, std::byte{'n'}, std::byte{'e'}};
+      require(run(*runtime, file.write(value)) == value.size() &&
+                  run(*runtime, file.seek(0, SEEK_SET)) == 0,
+              "aligned implicit I/O setup failed");
+      std::array<std::byte, value.size()> readback{};
+      require(run(*runtime, file.read(readback)) == readback.size() &&
+                  readback == value &&
+                  run(*runtime, file.stat()).size == value.size(),
+              "aligned implicit I/O readback failed");
+      run(*runtime, file.truncate(2048));
+    } else if (mode == "direct") {
+      run(*runtime, file.truncate(2048));
+      const std::string marker =
+          (std::filesystem::path(endpoint).parent_path() /
+           ".preferred-lane-direct-active")
+              .string();
+      std::array<std::byte, 1024> first_block{std::byte{0x31}};
+      std::array<std::byte, 1024> second_block{std::byte{0x52}};
+      std::size_t first_bytes = 0;
+      std::size_t second_bytes = 0;
+      std::error_code first_error;
+      std::error_code second_error;
+      std::thread first([&] {
+        auto written = file.write_at_blocking(0, first_block);
+        if (written) {
+          first_bytes = written.value();
+        } else {
+          first_error = written.error();
+        }
+      });
+      for (int retry = 0;
+           retry < 5000 && ::access(marker.c_str(), F_OK) != 0; ++retry) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+      const bool marker_ready = ::access(marker.c_str(), F_OK) == 0;
+      if (!marker_ready) {
+        first.join();
+        require(false,
+                "preferred-lane direct call did not hold its transport gate");
+      }
+      std::thread second([&] {
+        auto written = file.write_at_blocking(1024, second_block);
+        if (written) {
+          second_bytes = written.value();
+        } else {
+          second_error = written.error();
+        }
+      });
+      first.join();
+      second.join();
+      require(!first_error && !second_error &&
+                  first_bytes == first_block.size() &&
+                  second_bytes == second_block.size(),
+              "concurrent preferred-lane direct writes failed");
+      std::array<std::byte, 1024> first_readback{};
+      std::array<std::byte, 1024> second_readback{};
+      require(run(*runtime, file.read_at(0, first_readback)) ==
+                      first_readback.size() &&
+                  run(*runtime, file.read_at(1024, second_readback)) ==
+                      second_readback.size() &&
+                  first_readback == first_block &&
+                  second_readback == second_block,
+              "concurrent preferred-lane direct write readback failed");
+    } else {
+      const std::array<std::byte, 1> value{std::byte{0x7a}};
+      require(run(*runtime, file.write_at(0, value)) == value.size(),
+              "underprovisioned File fallback write failed");
+    }
+
+    run(*runtime, file.close());
+    run(*runtime, client.shutdown());
+    runtime->request_stop();
+    require(static_cast<bool>(runtime->join()),
+            "preferred-lane client Runtime::join failed");
+    return 0;
+  } catch (const std::exception& error) {
+    std::fprintf(stderr, "preferred-lane client failure: %s\n", error.what());
+    return 1;
+  }
+}
+
+void exercise_preferred_lane_routing(
+    const std::string& endpoint, orchfs::async::Server& server,
+    orchfs::async::Runtime& server_runtime) {
+  const auto aligned_fixture = make_preferred_lane_fixture(
+      server_runtime, "preferred-lane-aligned", 0);
+  const auto direct_fixture = make_preferred_lane_fixture(
+      server_runtime, "preferred-lane-direct", 2);
+
+  {
+    auto transport = connect_raw(
+        endpoint,
+        {.lane_count = 4, .ring_capacity = 8, .data_slot_size = 4096});
+    orchfs::async::RpcRequest request;
+    request.open_flags = O_RDWR;
+    const auto reply = raw_rpc(
+        transport, orchfs::async::Opcode::open,
+        make_raw_request(request, aligned_fixture.path));
+    require(reply.descriptor.status == 0 &&
+                orchfs::async::has_flag(
+                    reply.descriptor.flags,
+                    orchfs::async::DescriptorFlag::has_preferred_lane) &&
+                reply.descriptor.preferred_lane < 4 &&
+                reply.descriptor.preferred_lane %
+                        server_runtime.worker_count() ==
+                    server_runtime.owner_for(aligned_fixture.inode),
+            "full-coverage open did not advertise an owner-aligned lane");
+    raw_close(transport, reply.descriptor.result_length);
+  }
+
+  {
+    auto transport = connect_raw(
+        endpoint,
+        {.lane_count = 3, .ring_capacity = 8, .data_slot_size = 4096});
+    orchfs::async::RpcRequest request;
+    request.open_flags = O_RDWR;
+    const auto reply = raw_rpc(
+        transport, orchfs::async::Opcode::open,
+        make_raw_request(request, direct_fixture.path));
+    require(reply.descriptor.status == 0 &&
+                orchfs::async::has_flag(
+                    reply.descriptor.flags,
+                    orchfs::async::DescriptorFlag::has_preferred_lane) &&
+                reply.descriptor.preferred_lane == 2,
+            "nonzero inode owner did not advertise its exact lane");
+    raw_close(transport, reply.descriptor.result_length);
+  }
+
+  {
+    auto transport = connect_raw(
+        endpoint,
+        {.lane_count = 1, .ring_capacity = 8, .data_slot_size = 4096});
+    orchfs::async::RpcRequest request;
+    request.open_flags = O_RDWR;
+    const auto reply = raw_rpc(
+        transport, orchfs::async::Opcode::open,
+        make_raw_request(request, direct_fixture.path));
+    require(reply.descriptor.status == 0 &&
+                !orchfs::async::has_flag(
+                    reply.descriptor.flags,
+                    orchfs::async::DescriptorFlag::has_preferred_lane) &&
+                reply.descriptor.preferred_lane ==
+                    orchfs::async::kInvalidIpcLane,
+            "underprovisioned open remapped an unavailable inode owner");
+    raw_close(transport, reply.descriptor.result_length);
+  }
+
+  {
+    auto transport = connect_raw(
+        endpoint,
+        {.lane_count = 1, .ring_capacity = 8, .data_slot_size = 4096});
+    orchfs::async::RpcRequest request;
+    orchfs::async::IpcDescriptor descriptor;
+    descriptor.opcode = orchfs::async::Opcode::ping;
+    descriptor.flags = orchfs::async::DescriptorFlag::request |
+                       orchfs::async::DescriptorFlag::has_preferred_lane;
+    descriptor.preferred_lane = 0;
+    const auto error = transport.try_submit(
+        0, descriptor, make_raw_request(request));
+    require(!error, "malformed preferred-lane request submission failed");
+    const auto reply = raw_receive_eventually(transport, 0);
+    require(reply.descriptor.status == -EPROTO &&
+                !orchfs::async::has_flag(
+                    reply.descriptor.flags,
+                    orchfs::async::DescriptorFlag::has_preferred_lane) &&
+                reply.descriptor.preferred_lane ==
+                    orchfs::async::kInvalidIpcLane,
+            "server accepted or echoed a request-side preferred lane");
+  }
+
+  const std::string direct_marker =
+      root_path + "/.preferred-lane-direct-active";
+  const std::string direct_release =
+      root_path + "/.preferred-lane-direct-release";
+  const auto run_client_mode = [&](std::string_view mode,
+                                   const std::string& path,
+                                   std::size_t expected_handoffs) {
+    const auto before = server.session_stats().owner_handoffs;
+    const std::string mode_text(mode);
+    const pid_t child = ::fork();
+    require(child >= 0, "fork preferred-lane client failed");
+    if (child == 0) {
+      ::execl("/proc/self/exe", "async_client_server_test",
+              "--preferred-lane-client", endpoint.c_str(), path.c_str(),
+              mode_text.c_str(), static_cast<char*>(nullptr));
+      std::perror("exec preferred-lane client");
+      _exit(127);
+    }
+    bool direct_fallback_observed = true;
+    if (mode == "direct") {
+      for (int retry = 0;
+           retry < 5000 && ::access(direct_marker.c_str(), F_OK) != 0;
+           ++retry) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+      direct_fallback_observed = false;
+      for (int retry = 0; retry < 5000; ++retry) {
+        if (server.session_stats().owner_handoffs ==
+            before + expected_handoffs) {
+          direct_fallback_observed = true;
+          break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+      const int release = ::open(direct_release.c_str(),
+                                 O_CREAT | O_WRONLY | O_CLOEXEC, 0600);
+      require(release >= 0 && ::close(release) == 0,
+              "preferred-lane direct release marker failed");
+    }
+    int status = 0;
+    require(::waitpid(child, &status, 0) == child,
+            "waitpid preferred-lane client failed");
+    require(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+            "preferred-lane client process failed");
+    require(direct_fallback_observed,
+            "preferred-lane direct fallback was not observed while the "
+            "preferred gate was held");
+    require(server.session_stats().owner_handoffs ==
+                before + expected_handoffs,
+            std::string(mode) +
+                " preferred-lane client observed unexpected owner handoffs");
+  };
+
+  run_client_mode("aligned", aligned_fixture.path, 0);
+  delayed_preferred_lane_direct_once.store(false,
+                                            std::memory_order_release);
+  (void)::unlink(direct_marker.c_str());
+  (void)::unlink(direct_release.c_str());
+  run_client_mode("direct", direct_fixture.path, 1);
+  run_client_mode("fallback", direct_fixture.path, 1);
+  require(::unlink((root_path + aligned_fixture.path).c_str()) == 0 &&
+              ::unlink((root_path + direct_fixture.path).c_str()) == 0,
+          "preferred-lane fixture cleanup failed");
+  (void)::unlink(direct_marker.c_str());
+  (void)::unlink(direct_release.c_str());
+}
+
 int run_client(const std::string& endpoint) {
   try {
     for (int retry = 0; retry < 200 && ::access(endpoint.c_str(), F_OK) != 0;
@@ -3212,6 +3528,10 @@ int main(int argc, char* argv[]) {
     return run_benchmark_client(argv[2],
                                 static_cast<std::size_t>(run_index));
   }
+  if (argc == 5 &&
+      std::strcmp(argv[1], "--preferred-lane-client") == 0) {
+    return run_preferred_lane_client(argv[2], argv[3], argv[4]);
+  }
 
   const char* benchmark_value = std::getenv("ORCHFS_RUN_ASYNC_BENCHMARK");
   const bool run_benchmark =
@@ -3350,6 +3670,8 @@ int main(int argc, char* argv[]) {
                   std::memory_order_relaxed) == 0,
               "durable-write capability issued a redundant sync RPC");
     }
+
+    exercise_preferred_lane_routing(endpoint, *server, *runtime);
 
     orchfs::async::ServerSessionStats session_stats;
     orchfs::async::RuntimePollerStats server_poller_stats;

@@ -27,6 +27,7 @@ struct ServerSessionStats {
   std::size_t dma_regions{};
   std::size_t dma_registrations{};
   std::size_t dma_unregistrations{};
+  std::size_t owner_handoffs{};
 };
 
 class Server {

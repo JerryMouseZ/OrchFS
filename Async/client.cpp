@@ -266,6 +266,7 @@ class Session final : public std::enable_shared_from_this<Session> {
     RpcReply reply;
     std::error_code error;
     std::coroutine_handle<> continuation{};
+    std::optional<std::uint32_t> preferred_lane;
     std::size_t resume_worker{};
     std::uint32_t lane{};
     BlockingCall* blocking_call{};
@@ -299,6 +300,7 @@ class Session final : public std::enable_shared_from_this<Session> {
     Runtime::PollRegistration registration;
     detail::MpscInbox<InboxNode> inbox;
     std::atomic<std::size_t> active_submitters{0};
+    std::atomic<std::size_t> direct_holders{0};
     std::atomic<std::size_t> direct_waiters{0};
     std::atomic_flag transport_gate = ATOMIC_FLAG_INIT;
     std::atomic<bool> peer_failure_checked{false};
@@ -370,7 +372,8 @@ class Session final : public std::enable_shared_from_this<Session> {
       }
       pending_->continuation = continuation;
       pending_->resume_worker = Runtime::current_worker();
-      pending_->lane = session_->select_lane(pending_->resume_worker);
+      pending_->lane = session_->select_lane(pending_->resume_worker,
+                                             pending_->preferred_lane);
       return session_->enqueue(pending_);
     }
 
@@ -388,6 +391,7 @@ class Session final : public std::enable_shared_from_this<Session> {
 
   Task<Result<RpcReply>> rpc(
       Opcode opcode, Result<std::vector<std::byte>> encoded_request,
+      std::optional<std::uint32_t> preferred_lane = std::nullopt,
       bool stop_after_completion = false,
       std::span<const std::byte> request_tail = {},
       std::span<std::byte> response_target = {}) {
@@ -408,6 +412,7 @@ class Session final : public std::enable_shared_from_this<Session> {
       pending->request_tail = request_tail;
       pending->response_target = response_target;
       pending->direct_response = !response_target.empty();
+      pending->preferred_lane = preferred_lane;
       pending->stop_after_completion = stop_after_completion;
     } catch (const std::bad_alloc&) {
       co_return Result<RpcReply>::failure(
@@ -420,6 +425,7 @@ class Session final : public std::enable_shared_from_this<Session> {
 
   Task<Result<RpcReply>> rpc_header(
       Opcode opcode, RpcRequest request,
+      std::optional<std::uint32_t> preferred_lane = std::nullopt,
       std::span<const std::byte> request_tail = {},
       std::span<std::byte> response_target = {}) {
     auto created =
@@ -428,11 +434,13 @@ class Session final : public std::enable_shared_from_this<Session> {
       co_return Result<RpcReply>::failure(created.error());
     }
     auto pending = std::move(created).value();
+    pending->preferred_lane = preferred_lane;
     co_return co_await PendingAwaiter(shared_from_this(), pending);
   }
 
   Result<ReceivedIpcSlot> rpc_header_blocking(
       Opcode opcode, RpcRequest request,
+      std::optional<std::uint32_t> preferred_lane = std::nullopt,
       std::span<const std::byte> request_tail = {}) {
     if (auto* current_runtime = Runtime::current(); current_runtime != nullptr) {
       return Result<ReceivedIpcSlot>::failure(
@@ -441,7 +449,8 @@ class Session final : public std::enable_shared_from_this<Session> {
     }
 
     if (lanes_.size() > 1) {
-      return rpc_header_direct_blocking(opcode, request, request_tail);
+      return rpc_header_direct_blocking(opcode, request, preferred_lane,
+                                        request_tail);
     }
 
     auto created = make_header_pending(opcode, request, request_tail, {});
@@ -451,8 +460,13 @@ class Session final : public std::enable_shared_from_this<Session> {
     auto pending = std::move(created).value();
     BlockingCall call;
     pending->blocking_call = &call;
-    pending->lane = next_lane_.fetch_add(1, std::memory_order_relaxed) %
-                    static_cast<std::uint32_t>(lanes_.size());
+    if (preferred_lane && *preferred_lane >= lanes_.size()) {
+      return Result<ReceivedIpcSlot>::failure(
+          std::make_error_code(std::errc::invalid_argument));
+    }
+    pending->lane = preferred_lane.value_or(
+        next_lane_.fetch_add(1, std::memory_order_relaxed) %
+        static_cast<std::uint32_t>(lanes_.size()));
     pending->resume_worker = lanes_[pending->lane]->owner;
     if (!enqueue(pending)) {
       return Result<ReceivedIpcSlot>::failure(pending->error);
@@ -514,6 +528,7 @@ class Session final : public std::enable_shared_from_this<Session> {
   private:
   Result<ReceivedIpcSlot> rpc_header_direct_blocking(
       Opcode opcode, RpcRequest request,
+      std::optional<std::uint32_t> preferred_lane,
       std::span<const std::byte> request_tail) noexcept {
     if (sizeof(RpcRequest) > config_.data_slot_size ||
         request_tail.size() > config_.data_slot_size - sizeof(RpcRequest)) {
@@ -526,23 +541,67 @@ class Session final : public std::enable_shared_from_this<Session> {
     // at the transport gate and prevented KFS/SPDK from seeing concurrency.
     static thread_local const Session* direct_session = nullptr;
     static thread_local std::uint32_t direct_lane = 0;
-    if (direct_session != this) {
+    if (direct_session != this || direct_lane >= lanes_.size()) {
       direct_lane = next_direct_lane_.fetch_add(1, std::memory_order_relaxed) %
                     static_cast<std::uint32_t>(lanes_.size());
       direct_session = this;
     }
-    auto& lane = *lanes_[direct_lane];
-    lane.direct_waiters.fetch_add(1, std::memory_order_acq_rel);
-    while (lane.transport_gate.test_and_set(std::memory_order_acquire)) {
-      if (!accepting_.load(std::memory_order_acquire)) {
-        lane.direct_waiters.fetch_sub(1, std::memory_order_acq_rel);
+    if (preferred_lane && *preferred_lane >= lanes_.size()) {
+      return Result<ReceivedIpcSlot>::failure(
+          std::make_error_code(std::errc::invalid_argument));
+    }
+
+    std::uint32_t selected_lane = direct_lane;
+    bool gate_acquired = false;
+    if (preferred_lane) {
+      auto& preferred = *lanes_[*preferred_lane];
+      preferred.direct_waiters.fetch_add(1, std::memory_order_acq_rel);
+      for (;;) {
+        if (!preferred.transport_gate.test_and_set(
+                std::memory_order_acquire)) {
+          selected_lane = *preferred_lane;
+          gate_acquired = true;
+          break;
+        }
+        if (preferred.direct_holders.load(std::memory_order_acquire) != 0 ||
+            !accepting_.load(std::memory_order_acquire)) {
+          break;
+        }
+        cpu_relax();
+      }
+      preferred.direct_waiters.fetch_sub(1, std::memory_order_acq_rel);
+      if (!gate_acquired &&
+          !accepting_.load(std::memory_order_acquire)) {
         return Result<ReceivedIpcSlot>::failure(
             std::make_error_code(std::errc::not_connected));
       }
-      cpu_relax();
+      if (!gate_acquired && selected_lane == *preferred_lane &&
+          lanes_.size() > 1) {
+        selected_lane = (selected_lane + 1U) %
+                        static_cast<std::uint32_t>(lanes_.size());
+      }
     }
-    lane.direct_waiters.fetch_sub(1, std::memory_order_acq_rel);
+    auto& lane = *lanes_[selected_lane];
+    if (!gate_acquired) {
+      lane.direct_waiters.fetch_add(1, std::memory_order_acq_rel);
+      while (lane.transport_gate.test_and_set(std::memory_order_acquire)) {
+        if (!accepting_.load(std::memory_order_acquire)) {
+          lane.direct_waiters.fetch_sub(1, std::memory_order_acq_rel);
+          return Result<ReceivedIpcSlot>::failure(
+              std::make_error_code(std::errc::not_connected));
+        }
+        cpu_relax();
+      }
+      lane.direct_waiters.fetch_sub(1, std::memory_order_acq_rel);
+    }
     GateGuard gate_guard{&lane.transport_gate};
+    lane.direct_holders.fetch_add(1, std::memory_order_acq_rel);
+    struct DirectHolderGuard final {
+      LaneState* lane;
+      ~DirectHolderGuard() {
+        lane->direct_holders.fetch_sub(1, std::memory_order_acq_rel);
+      }
+    } direct_holder_guard{&lane};
 
     if (!accepting_.load(std::memory_order_acquire)) {
       return Result<ReceivedIpcSlot>::failure(
@@ -610,6 +669,10 @@ class Session final : public std::enable_shared_from_this<Session> {
                 std::make_error_code(std::errc::protocol_error));
           }
           continue;
+        }
+        if (!valid_preferred_lane_response(incoming, opcode)) {
+          return Result<ReceivedIpcSlot>::failure(
+              std::make_error_code(std::errc::protocol_error));
         }
         if (trace_started_ns != 0) {
           orchfs_repro_trace_end(
@@ -690,7 +753,12 @@ class Session final : public std::enable_shared_from_this<Session> {
     }
   }
 
-  std::uint32_t select_lane(std::size_t resume_worker) noexcept {
+  std::uint32_t select_lane(
+      std::size_t resume_worker,
+      std::optional<std::uint32_t> preferred_lane) noexcept {
+    if (preferred_lane) {
+      return *preferred_lane;
+    }
     const std::uint32_t asynchronous_lanes = config_.lane_count > 1
         ? config_.lane_count - 1 : config_.lane_count;
     if (asynchronous_lanes <= runtime_->worker_count()) {
@@ -956,6 +1024,12 @@ class Session final : public std::enable_shared_from_this<Session> {
     }
     auto pending = std::move(found->second);
     lane.pending.erase(found);
+    if (!valid_preferred_lane_response(descriptor,
+                                       pending->descriptor.opcode)) {
+      finish_pending(pending,
+                     std::make_error_code(std::errc::protocol_error));
+      return true;
+    }
     if (pending->blocking_call != nullptr) {
       finish_blocking_pending(pending, {}, std::move(completion));
       return true;
@@ -987,6 +1061,23 @@ class Session final : public std::enable_shared_from_this<Session> {
     }
     finish_pending(pending, {}, descriptor, std::move(payload));
     return true;
+  }
+
+  [[nodiscard]] bool valid_preferred_lane_response(
+      const IpcDescriptor& descriptor, Opcode opcode) const noexcept {
+    const bool advertised = has_flag(
+        descriptor.flags, DescriptorFlag::has_preferred_lane);
+    if (!valid_preferred_lane_encoding(
+            descriptor, static_cast<std::uint32_t>(lanes_.size()))) {
+      return false;
+    }
+    if (!advertised) {
+      return true;
+    }
+    const bool open_response =
+        opcode == Opcode::open || opcode == Opcode::open_at;
+    return open_response && descriptor.status == 0 &&
+           descriptor.preferred_lane < lanes_.size();
   }
 
   void fail_lane(LaneState& lane, std::error_code error) noexcept {
@@ -1291,7 +1382,8 @@ Task<Result<File>> Client::open(std::string path, int flags,
   request.open_flags = flags;
   request.mode = mode;
   ORCHFS_TRY(reply, co_await session_->rpc(
-      Opcode::open, make_request(session_->max_payload(), request, path)));
+      Opcode::open, make_request(session_->max_payload(), request, path),
+      std::uint32_t{0}));
   if (auto error = status_error(reply.descriptor.status)) {
     co_return Result<File>::failure(error);
   }
@@ -1300,9 +1392,14 @@ Task<Result<File>> Client::open(std::string path, int flags,
     co_return Result<File>::failure(std::make_error_code(std::errc::io_error));
   }
   session_->add_handle();
+  const auto preferred_lane =
+      has_flag(reply.descriptor.flags, DescriptorFlag::has_preferred_lane)
+          ? std::optional<std::uint32_t>{reply.descriptor.preferred_lane}
+          : std::nullopt;
   co_return Result<File>::success(File(
       session_, handle,
-      has_flag(reply.descriptor.flags, DescriptorFlag::write_durable)));
+      has_flag(reply.descriptor.flags, DescriptorFlag::write_durable),
+      preferred_lane));
 }
 
 Task<Result<File>> Client::open_at(const Directory& directory,
@@ -1316,7 +1413,8 @@ Task<Result<File>> Client::open_at(const Directory& directory,
   request.open_flags = flags;
   request.mode = mode;
   ORCHFS_TRY(reply, co_await session_->rpc(
-      Opcode::open_at, make_request(session_->max_payload(), request, path)));
+      Opcode::open_at, make_request(session_->max_payload(), request, path),
+      std::uint32_t{0}));
   if (auto error = status_error(reply.descriptor.status)) {
     co_return Result<File>::failure(error);
   }
@@ -1325,9 +1423,14 @@ Task<Result<File>> Client::open_at(const Directory& directory,
     co_return Result<File>::failure(std::make_error_code(std::errc::protocol_error));
   }
   session_->add_handle();
+  const auto preferred_lane =
+      has_flag(reply.descriptor.flags, DescriptorFlag::has_preferred_lane)
+          ? std::optional<std::uint32_t>{reply.descriptor.preferred_lane}
+          : std::nullopt;
   co_return Result<File>::success(File(
       session_, handle,
-      has_flag(reply.descriptor.flags, DescriptorFlag::write_durable)));
+      has_flag(reply.descriptor.flags, DescriptorFlag::write_durable),
+      preferred_lane));
 }
 
 Task<Result<Directory>> Client::open_directory(std::string path) {
@@ -1337,7 +1440,7 @@ Task<Result<Directory>> Client::open_directory(std::string path) {
   RpcRequest request;
   ORCHFS_TRY(reply, co_await session_->rpc(
       Opcode::open_directory,
-      make_request(session_->max_payload(), request, path)));
+      make_request(session_->max_payload(), request, path), std::uint32_t{0}));
   if (auto error = status_error(reply.descriptor.status)) {
     co_return Result<Directory>::failure(error);
   }
@@ -1358,7 +1461,7 @@ Task<Result<Directory>> Client::open_directory(const File& file) {
   request.handle = file.handle_;
   ORCHFS_TRY(reply, co_await session_->rpc(
       Opcode::open_directory_handle,
-      make_request(session_->max_payload(), request)));
+      make_request(session_->max_payload(), request), std::uint32_t{0}));
   if (auto error = status_error(reply.descriptor.status)) {
     co_return Result<Directory>::failure(error);
   }
@@ -1378,7 +1481,7 @@ Task<Result<FileStat>> Client::stat(std::string path) {
   RpcRequest request;
   ORCHFS_TRY(reply, co_await session_->rpc(
       Opcode::stat_path,
-      make_request(session_->max_payload(), request, path)));
+      make_request(session_->max_payload(), request, path), std::uint32_t{0}));
   ORCHFS_TRY(decoded, decode_reply<RpcFileStat>(reply));
   co_return Result<FileStat>::success(from_wire(decoded));
 }
@@ -1390,7 +1493,8 @@ Task<Result<void>> Client::path_mutation(Opcode opcode, RpcRequest request,
     co_return Result<void>::failure(Errc::invalid_handle);
   }
   ORCHFS_TRY(reply, co_await session_->rpc(
-      opcode, make_request(session_->max_payload(), request, path1, path2)));
+      opcode, make_request(session_->max_payload(), request, path1, path2),
+      std::uint32_t{0}));
   const auto error = status_error(reply.descriptor.status);
   co_return error ? Result<void>::failure(error) : Result<void>::success();
 }
@@ -1434,7 +1538,7 @@ Task<Result<void>> Client::shutdown() {
   auto session = session_;
   ORCHFS_TRY(reply, co_await session->rpc(
       Opcode::shutdown_session,
-      make_request(session->max_payload(), request), true));
+      make_request(session->max_payload(), request), std::uint32_t{0}, true));
   const auto error = status_error(reply.descriptor.status);
   session_.reset();
   co_return error ? Result<void>::failure(error) : Result<void>::success();
@@ -1445,13 +1549,15 @@ bool Client::valid() const noexcept {
 }
 
 File::File(std::shared_ptr<Session> session, RemoteHandle handle,
-           bool write_durable) noexcept
+           bool write_durable,
+           std::optional<std::uint32_t> preferred_lane) noexcept
     : session_(std::move(session)), handle_(handle),
-      write_durable_(write_durable) {}
+      preferred_lane_(preferred_lane), write_durable_(write_durable) {}
 
 File::File(File&& other) noexcept
     : session_(std::move(other.session_)),
       handle_(std::exchange(other.handle_, kInvalidRemoteHandle)),
+      preferred_lane_(std::exchange(other.preferred_lane_, std::nullopt)),
       write_durable_(std::exchange(other.write_durable_, false)),
       offset_gate_(std::move(other.offset_gate_)) {}
 
@@ -1462,6 +1568,7 @@ File& File::operator=(File&& other) noexcept {
     }
     session_ = std::move(other.session_);
     handle_ = std::exchange(other.handle_, kInvalidRemoteHandle);
+    preferred_lane_ = std::exchange(other.preferred_lane_, std::nullopt);
     write_durable_ = std::exchange(other.write_durable_, false);
     offset_gate_ = std::move(other.offset_gate_);
   }
@@ -1493,7 +1600,8 @@ Task<Result<std::size_t>> File::read_unlocked(std::span<std::byte> buffer) {
     request.length = chunk;
     request.flags = static_cast<std::uint32_t>(RpcRequestFlag::implicit_offset);
     ORCHFS_TRY(reply, co_await session_->rpc_header(
-        Opcode::read, request, {}, buffer.subspan(completed, chunk)));
+        Opcode::read, request, preferred_lane_, {},
+        buffer.subspan(completed, chunk)));
     if (auto error = status_error(reply.descriptor.status)) {
       co_return Result<std::size_t>::failure(error);
     }
@@ -1535,7 +1643,8 @@ Task<Result<std::size_t>> File::write_unlocked(
     request.flags = static_cast<std::uint32_t>(RpcRequestFlag::implicit_offset) |
                     static_cast<std::uint32_t>(RpcRequestFlag::data_follows);
     ORCHFS_TRY(reply, co_await session_->rpc_header(
-        Opcode::write, request, buffer.subspan(completed, chunk)));
+        Opcode::write, request, preferred_lane_,
+        buffer.subspan(completed, chunk)));
     if (auto error = status_error(reply.descriptor.status)) {
       co_return Result<std::size_t>::failure(error);
     }
@@ -1569,7 +1678,8 @@ Task<Result<std::size_t>> File::read_at(std::uint64_t offset,
     request.offset = static_cast<std::int64_t>(offset + completed);
     request.length = chunk;
     ORCHFS_TRY(reply, co_await session_->rpc_header(
-        Opcode::read_at, request, {}, buffer.subspan(completed, chunk)));
+        Opcode::read_at, request, preferred_lane_, {},
+        buffer.subspan(completed, chunk)));
     if (auto error = status_error(reply.descriptor.status)) {
       co_return Result<std::size_t>::failure(error);
     }
@@ -1608,7 +1718,8 @@ Result<std::size_t> File::read_at_blocking(
     request.offset = static_cast<std::int64_t>(offset + completed);
     request.length = chunk;
     auto received =
-        session_->rpc_header_blocking(Opcode::read_at, request);
+        session_->rpc_header_blocking(Opcode::read_at, request,
+                                      preferred_lane_);
     if (!received) {
       return Result<std::size_t>::failure(received.error());
     }
@@ -1652,7 +1763,8 @@ Task<Result<std::size_t>> File::write_at(
     request.length = chunk;
     request.flags = static_cast<std::uint32_t>(RpcRequestFlag::data_follows);
     ORCHFS_TRY(reply, co_await session_->rpc_header(
-        Opcode::write_at, request, buffer.subspan(completed, chunk)));
+        Opcode::write_at, request, preferred_lane_,
+        buffer.subspan(completed, chunk)));
     if (auto error = status_error(reply.descriptor.status)) {
       co_return Result<std::size_t>::failure(error);
     }
@@ -1688,7 +1800,8 @@ Result<std::size_t> File::write_at_blocking(
     request.length = chunk;
     request.flags = static_cast<std::uint32_t>(RpcRequestFlag::data_follows);
     auto received = session_->rpc_header_blocking(
-        Opcode::write_at, request, buffer.subspan(completed, chunk));
+        Opcode::write_at, request, preferred_lane_,
+        buffer.subspan(completed, chunk));
     if (!received) {
       return Result<std::size_t>::failure(received.error());
     }
@@ -1726,7 +1839,8 @@ Task<Result<std::uint64_t>> File::seek_unlocked(std::int64_t offset,
   request.offset = offset;
   request.whence = whence;
   ORCHFS_TRY(reply, co_await session_->rpc(
-      Opcode::seek, make_request(session_->max_payload(), request)));
+      Opcode::seek, make_request(session_->max_payload(), request),
+      preferred_lane_));
   if (auto error = status_error(reply.descriptor.status)) {
     co_return Result<std::uint64_t>::failure(error);
   }
@@ -1740,7 +1854,8 @@ Task<Result<FileStat>> File::stat() {
   RpcRequest request;
   request.handle = handle_;
   ORCHFS_TRY(reply, co_await session_->rpc(
-      Opcode::stat_handle, make_request(session_->max_payload(), request)));
+      Opcode::stat_handle, make_request(session_->max_payload(), request),
+      preferred_lane_));
   ORCHFS_TRY(decoded, decode_reply<RpcFileStat>(reply));
   co_return Result<FileStat>::success(from_wire(decoded));
 }
@@ -1752,7 +1867,8 @@ Task<Result<FileSystemStat>> File::statfs() {
   RpcRequest request;
   request.handle = handle_;
   ORCHFS_TRY(reply, co_await session_->rpc(
-      Opcode::statfs, make_request(session_->max_payload(), request)));
+      Opcode::statfs, make_request(session_->max_payload(), request),
+      preferred_lane_));
   ORCHFS_TRY(decoded, decode_reply<RpcStatFs>(reply));
   co_return Result<FileSystemStat>::success(from_wire(decoded));
 }
@@ -1766,7 +1882,7 @@ Task<Result<void>> File::truncate(std::uint64_t size) {
   request.length = size;
   ORCHFS_TRY(reply, co_await session_->rpc(
       Opcode::truncate_handle,
-      make_request(session_->max_payload(), request)));
+      make_request(session_->max_payload(), request), preferred_lane_));
   const auto error = status_error(reply.descriptor.status);
   co_return error ? Result<void>::failure(error) : Result<void>::success();
 }
@@ -1781,7 +1897,8 @@ Task<Result<void>> File::sync() {
   RpcRequest request;
   request.handle = handle_;
   ORCHFS_TRY(reply, co_await session_->rpc(
-      Opcode::sync, make_request(session_->max_payload(), request)));
+      Opcode::sync, make_request(session_->max_payload(), request),
+      preferred_lane_));
   const auto error = status_error(reply.descriptor.status);
   co_return error ? Result<void>::failure(error) : Result<void>::success();
 }
@@ -1798,7 +1915,8 @@ Task<Result<int>> File::get_flags() {
   request.handle = handle_;
   request.value = F_GETFL;
   ORCHFS_TRY(reply, co_await session_->rpc(
-      Opcode::set_flags, make_request(session_->max_payload(), request)));
+      Opcode::set_flags, make_request(session_->max_payload(), request),
+      preferred_lane_));
   if (auto error = status_error(reply.descriptor.status)) {
     co_return Result<int>::failure(error);
   }
@@ -1815,7 +1933,8 @@ Task<Result<void>> File::set_flags(int flags) {
   request.value = F_SETFL;
   request.open_flags = flags;
   ORCHFS_TRY(reply, co_await session_->rpc(
-      Opcode::set_flags, make_request(session_->max_payload(), request)));
+      Opcode::set_flags, make_request(session_->max_payload(), request),
+      preferred_lane_));
   const auto error = status_error(reply.descriptor.status);
   co_return error ? Result<void>::failure(error) : Result<void>::success();
 }
@@ -1827,12 +1946,14 @@ Task<Result<void>> File::close() {
   RpcRequest request;
   request.handle = handle_;
   ORCHFS_TRY(reply, co_await session_->rpc(
-      Opcode::close, make_request(session_->max_payload(), request)));
+      Opcode::close, make_request(session_->max_payload(), request),
+      std::uint32_t{0}));
   const auto error = status_error(reply.descriptor.status);
   if (error) {
     co_return Result<void>::failure(error);
   }
   handle_ = kInvalidRemoteHandle;
+  preferred_lane_.reset();
   session_->release_handle_after_close();
   session_.reset();
   co_return Result<void>::success();
@@ -1915,7 +2036,7 @@ Task<Result<void>> Directory::close() {
   request.handle = handle_;
   ORCHFS_TRY(reply, co_await session_->rpc(
       Opcode::close_directory,
-      make_request(session_->max_payload(), request)));
+      make_request(session_->max_payload(), request), std::uint32_t{0}));
   const auto error = status_error(reply.descriptor.status);
   if (error) {
     co_return Result<void>::failure(error);

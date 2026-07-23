@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -118,9 +119,11 @@ class File {
   Task<Result<std::uint64_t>> seek_unlocked(std::int64_t offset, int whence);
 
   File(std::shared_ptr<Session> session, RemoteHandle handle,
-       bool write_durable) noexcept;
+       bool write_durable,
+       std::optional<std::uint32_t> preferred_lane) noexcept;
   std::shared_ptr<Session> session_;
   RemoteHandle handle_{kInvalidRemoteHandle};
+  std::optional<std::uint32_t> preferred_lane_;
   bool write_durable_{};
   RangeArbiter offset_gate_;
 

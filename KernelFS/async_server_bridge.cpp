@@ -19,6 +19,7 @@ extern "C" {
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <limits>
 #include <memory>
@@ -390,6 +391,9 @@ int orchfs_async_server_stop(void) {
     if (state.server) {
         state.server->request_drain();
         auto joined = state.server->join();
+        const auto stats = state.server->session_stats();
+        std::fprintf(stderr, "OrchFS async owner handoffs: %zu\n",
+                     stats.owner_handoffs);
         if (!joined) {
             error = to_errno(joined.error());
         }

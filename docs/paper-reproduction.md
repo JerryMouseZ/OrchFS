@@ -238,6 +238,16 @@ NUMA node，按“本地物理核、远端物理核、本地 SMT sibling、远�
 `commands.log`，主微基准还逐行写入 `results.csv`。若二者所需 CPU 总数超过
 runner 的 affinity，case 直接失败，不能退回到共享同一逻辑 CPU。
 
+`--kfs-workers 0` 保留各 case 的默认 KFS worker 数，正数则覆盖所有选中 case。
+例如 S2 的窄验收可选择 `fig03/aligned_4KiB`，并同时传
+`--kfs-workers 16 --client-lanes 16`；有效 KFS worker 数仍逐行记录在
+`results.csv`，override 也记录在 manifest，CPU 与 SHM 容量检查不会绕过。
+再加 `--implicit-offset` 会把选中 case 改为顺序 `read`/`write`，用于把
+隐式文件偏移路径与默认的 `pread`/`pwrite` 结果分开记录；`results.csv`
+的 `offset_mode` 列会明确标为 `implicit` 或 `positioned`。隐式模式要求
+case 有非零的预填充区间；runner 会在任何破坏性准备前拒绝 append-only 的
+零预填充 case。
+
 每个 IPC data slot 可容纳 2 MiB 请求再加协议头。默认 ring capacity 随 lane
 数从 64 缩到 16，使 SQ/CQ payload ring 总量保持在约 2 GiB 内；Filebench 的
 parent prepare 与 fork 后 worker 会同时持有 session，因此固定使用 16 lane、

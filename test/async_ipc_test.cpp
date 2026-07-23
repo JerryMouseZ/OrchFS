@@ -183,6 +183,17 @@ void assert_payload(std::span<const std::byte> actual,
 }  // namespace
 
 int main() {
+    IpcDescriptor preferred_lane_wire{};
+    assert(valid_preferred_lane_encoding(preferred_lane_wire, 3));
+    preferred_lane_wire.preferred_lane = 0;
+    assert(!valid_preferred_lane_encoding(preferred_lane_wire, 3));
+    preferred_lane_wire.flags |= DescriptorFlag::has_preferred_lane;
+    assert(valid_preferred_lane_encoding(preferred_lane_wire, 3));
+    preferred_lane_wire.preferred_lane = 3;
+    assert(!valid_preferred_lane_encoding(preferred_lane_wire, 3));
+    preferred_lane_wire.preferred_lane = kInvalidIpcLane;
+    assert(!valid_preferred_lane_encoding(preferred_lane_wire, 3));
+
     const std::string socket_path =
         "/tmp/orchfs-async-ipc-" + std::to_string(::getpid()) + ".sock";
     ::unlink(socket_path.c_str());

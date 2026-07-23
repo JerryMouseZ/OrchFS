@@ -44,6 +44,7 @@ struct options {
   unsigned files;
   unsigned series_ms;
   size_t latency_sample_limit;
+  bool implicit_offset;
   bool cleanup;
   bool allow_host_fs;
 };
@@ -85,6 +86,7 @@ static void usage(const char *program) {
           "  --bytes-per-thread N | --duration-sec N\n"
           "  --threads N --files N --fsync none|each|end\n"
           "  --offset-alignment N [--unaligned-to N]\n"
+          "  --implicit-offset (sequential access only)\n"
           "  --seed N --label text --series-ms N --series-file path\n"
           "  --latency-samples N --cleanup --allow-host-fs\n",
           program);
@@ -417,13 +419,36 @@ static void *worker_main(void *opaque) {
       publish_error(worker->shared_error, EINVAL);
       break;
     }
+    if (options->implicit_offset &&
+        cursor > options->prepare_bytes - length) {
+      if (lseek(worker->fd, 0, SEEK_SET) < 0) {
+        const int error_number = errno;
+        fprintf(stderr,
+                "orchfs_repro_error label=%s thread=%u stage=lseek "
+                "errno=%d\n",
+                options->label, worker->id, error_number);
+        publish_error(worker->shared_error, error_number);
+        break;
+      }
+      cursor = 0;
+    }
     const uint64_t offset = choose_offset(worker, length, cursor);
     const uint64_t operation_started = now_ns();
-    const ssize_t completed = options->operation == OP_WRITE
-                                  ? pwrite(worker->fd, buffer, (size_t)length,
-                                           (off_t)offset)
-                                  : pread(worker->fd, buffer, (size_t)length,
-                                          (off_t)offset);
+    ssize_t completed;
+    const char *operation_name;
+    if (options->operation == OP_WRITE) {
+      operation_name = options->implicit_offset ? "write" : "pwrite";
+      completed = options->implicit_offset
+                      ? write(worker->fd, buffer, (size_t)length)
+                      : pwrite(worker->fd, buffer, (size_t)length,
+                               (off_t)offset);
+    } else {
+      operation_name = options->implicit_offset ? "read" : "pread";
+      completed = options->implicit_offset
+                      ? read(worker->fd, buffer, (size_t)length)
+                      : pread(worker->fd, buffer, (size_t)length,
+                              (off_t)offset);
+    }
     int error_number = completed == (ssize_t)length
                            ? 0
                            : completed < 0 ? errno : EIO;
@@ -443,8 +468,7 @@ static void *worker_main(void *opaque) {
                 "errno=%d offset=%" PRIu64 " length=%" PRIu64
                 " completed=%zd\n",
                 options->label, worker->id,
-                options->operation == OP_WRITE ? "pwrite" : "pread",
-                error_number, offset, length, completed);
+                operation_name, error_number, offset, length, completed);
       }
       publish_error(worker->shared_error, error_number);
       break;
@@ -674,7 +698,8 @@ static int run_measurement(struct options *options) {
     const double p99_us = latencies == NULL
                               ? 0.0
                               : (double)latencies[p99_index] / 1000.0;
-    printf("orchfs_repro_result label=%s operation=%s access=%s size_mode=%s "
+    printf("orchfs_repro_result label=%s operation=%s access=%s "
+           "offset_mode=%s size_mode=%s "
            "fixed_size=%" PRIu64 " min_size=%" PRIu64
            " max_size=%" PRIu64 " threads=%u files=%u prepare_bytes=%" PRIu64
            " bytes=%" PRIu64 " operations=%" PRIu64
@@ -687,6 +712,7 @@ static int run_measurement(struct options *options) {
                ? "random"
                : options->access == ACCESS_SEQUENTIAL ? "sequential"
                                                        : "append",
+           options->implicit_offset ? "implicit" : "positioned",
            options->size_mode == SIZE_FIXED
                ? "fixed"
                : options->size_mode == SIZE_PM10 ? "pm10" : "uniform",
@@ -769,6 +795,7 @@ int main(int argc, char **argv) {
     OPT_SERIES_MS,
     OPT_SERIES_FILE,
     OPT_LATENCY_SAMPLES,
+    OPT_IMPLICIT_OFFSET,
     OPT_CLEANUP,
     OPT_ALLOW_HOST_FS,
     OPT_HELP,
@@ -795,6 +822,7 @@ int main(int argc, char **argv) {
       {"series-ms", required_argument, NULL, OPT_SERIES_MS},
       {"series-file", required_argument, NULL, OPT_SERIES_FILE},
       {"latency-samples", required_argument, NULL, OPT_LATENCY_SAMPLES},
+      {"implicit-offset", no_argument, NULL, OPT_IMPLICIT_OFFSET},
       {"cleanup", no_argument, NULL, OPT_CLEANUP},
       {"allow-host-fs", no_argument, NULL, OPT_ALLOW_HOST_FS},
       {"help", no_argument, NULL, OPT_HELP},
@@ -934,6 +962,9 @@ int main(int argc, char **argv) {
       }
       options.latency_sample_limit = (size_t)parsed;
       break;
+    case OPT_IMPLICIT_OFFSET:
+      options.implicit_offset = true;
+      break;
     case OPT_CLEANUP:
       options.cleanup = true;
       break;
@@ -964,7 +995,9 @@ int main(int argc, char **argv) {
   if (options.minimum_size == 0 ||
       options.maximum_size < options.minimum_size ||
       options.maximum_size > SIZE_MAX ||
-      (options.operation == OP_READ && options.access == ACCESS_APPEND)) {
+      (options.operation == OP_READ && options.access == ACCESS_APPEND) ||
+      (options.implicit_offset &&
+       (options.access != ACCESS_SEQUENTIAL || options.prepare_bytes == 0))) {
     goto invalid;
   }
 

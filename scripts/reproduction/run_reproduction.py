@@ -34,7 +34,8 @@ IPC_DATA_SLOT_SIZE = 2 * MIB + 128
 SEED = 20260722
 RESULT_FIELDS = [
     "figure", "case", "version", "scale", "repeat", "status",
-    "exit_code", "operation", "access", "size_mode", "fixed_size",
+    "exit_code", "operation", "access", "offset_mode", "size_mode",
+    "fixed_size",
     "min_size", "max_size", "threads", "files", "kfs_workers",
     "client_workers",
     "kfs_cpu_list", "client_cpu_list", "client_lanes",
@@ -64,6 +65,7 @@ class Case:
     fsync: str = "each"
     offset_alignment: int = 1
     unaligned_to: int = 0
+    implicit_offset: bool = False
     # Zero selects one KFS worker per benchmark thread, capped at the default
     # 16-worker service width.  A single outstanding POSIX request otherwise
     # pays two needless cross-worker handoffs between its SHM lane and inode
@@ -684,6 +686,8 @@ class Runner:
         ]
         if case.unaligned_to:
             arguments += ["--unaligned-to", str(case.unaligned_to)]
+        if case.implicit_offset:
+            arguments.append("--implicit-offset")
         if phase in {"all", "prepare"}:
             arguments += ["--prepare-bytes", str(case.prepare_bytes)]
         else:
@@ -803,6 +807,9 @@ class Runner:
             "exit_code": exit_code,
             "operation": parsed.get("operation", case.operation),
             "access": parsed.get("access", case.access),
+            "offset_mode": parsed.get(
+                "offset_mode",
+                "implicit" if case.implicit_offset else "positioned"),
             "size_mode": parsed.get("size_mode", case.size_mode),
             "fixed_size": parsed.get("fixed_size", case.size),
             "min_size": parsed.get("min_size", case.min_size),
@@ -909,6 +916,8 @@ def write_manifest(args: argparse.Namespace, output: pathlib.Path,
         "expected_model": args.expected_model,
         "expected_serial": args.expected_serial,
         "async_write_durability": args.async_durability,
+        "kfs_workers_override": str(args.kfs_workers),
+        "implicit_offset_override": int(args.implicit_offset),
         "initial_driver": (pathlib.Path(
             f"/sys/bus/pci/devices/{args.bdf}/driver").resolve().name
             if pathlib.Path(f"/sys/bus/pci/devices/{args.bdf}/driver").exists()
@@ -980,6 +989,14 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--async-trace-build", type=pathlib.Path,
                         default=ROOT / "build-repro-trace")
     parser.add_argument(
+        "--kfs-workers", type=int, default=0,
+        help=("0 keeps each case's worker count; a positive value overrides "
+              "all selected cases"))
+    parser.add_argument(
+        "--implicit-offset", action="store_true",
+        help=("measure selected cases with sequential read/write instead of "
+              "pread/pwrite"))
+    parser.add_argument(
         "--client-workers", type=int, default=0,
         help="0 chooses max(1, min(8, benchmark threads))")
     parser.add_argument(
@@ -1004,6 +1021,8 @@ def parse_args() -> argparse.Namespace:
         args.repeats = 1 if args.scale == "smoke" else 3
     if args.repeats <= 0:
         parser.error("--repeats must be positive")
+    if args.kfs_workers < 0:
+        parser.error("--kfs-workers must be non-negative")
     if args.client_workers < 0:
         parser.error("--client-workers must be non-negative")
     if args.client_lanes < 0:
@@ -1027,6 +1046,18 @@ def main() -> int:
         expression = re.compile(args.case_regex)
         cases = [case for case in cases
                  if expression.search(f"fig{case.figure}/{case.name}")]
+    if args.kfs_workers > 0:
+        cases = [dataclasses.replace(case, workers=args.kfs_workers)
+                 for case in cases]
+    if args.implicit_offset:
+        unsupported = [f"fig{case.figure}/{case.name}" for case in cases
+                       if case.prepare_bytes == 0]
+        if unsupported:
+            raise SystemExit(
+                "--implicit-offset requires a non-zero prepared extent; "
+                "exclude: " + ", ".join(unsupported))
+        cases = [dataclasses.replace(
+            case, access="sequential", implicit_offset=True) for case in cases]
     if args.list_cases:
         for case in cases:
             print(f"fig{case.figure}/{case.name}")

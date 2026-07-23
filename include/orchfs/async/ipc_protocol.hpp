@@ -3,14 +3,17 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <system_error>
 #include <type_traits>
 
 namespace orchfs::async {
 
 inline constexpr std::uint32_t kIpcMagic = 0x4f524348U;  // "ORCH"
-inline constexpr std::uint32_t kIpcProtocolVersion = 4;
+inline constexpr std::uint32_t kIpcProtocolVersion = 5;
 inline constexpr std::uint32_t kIpcCacheLineSize = 64;
+inline constexpr std::uint32_t kInvalidIpcLane =
+    std::numeric_limits<std::uint32_t>::max();
 // Linux limits one SCM_RIGHTS control message to 253 file descriptors. One
 // memfd plus two eventfds per lane leaves room for at most 126 lanes; keep a
 // small margin for future control descriptors.
@@ -58,6 +61,7 @@ enum class DescriptorFlag : std::uint16_t {
     has_payload = 1U << 2U,
     end_of_stream = 1U << 3U,
     write_durable = 1U << 4U,
+    has_preferred_lane = 1U << 5U,
 };
 
 [[nodiscard]] constexpr DescriptorFlag operator|(DescriptorFlag lhs,
@@ -101,12 +105,20 @@ struct IpcDescriptor {
     std::int32_t status{0};
     Opcode opcode{Opcode::invalid};
     DescriptorFlag flags{DescriptorFlag::none};
-    std::uint32_t reserved{0};
+    std::uint32_t preferred_lane{kInvalidIpcLane};
 };
 
 static_assert(std::is_standard_layout_v<IpcDescriptor>);
 static_assert(std::is_trivially_copyable_v<IpcDescriptor>);
 static_assert(sizeof(IpcDescriptor) == 88);
+
+[[nodiscard]] constexpr bool valid_preferred_lane_encoding(
+    const IpcDescriptor& descriptor, std::uint32_t lane_count) noexcept {
+    if (!has_flag(descriptor.flags, DescriptorFlag::has_preferred_lane)) {
+        return descriptor.preferred_lane == kInvalidIpcLane;
+    }
+    return descriptor.preferred_lane < lane_count;
+}
 
 enum class SessionState : std::uint32_t {
     initializing = 0,

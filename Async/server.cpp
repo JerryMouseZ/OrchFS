@@ -39,6 +39,10 @@ constexpr std::uint64_t kNotDirectoryCursor =
 constexpr std::uint64_t kWholeHandleRange =
     std::numeric_limits<std::uint64_t>::max();
 
+struct alignas(kIpcCacheLineSize) OwnerHandoffCounter {
+  std::atomic<std::size_t> value{0};
+};
+
 constexpr std::uint64_t opcode_bit(Opcode opcode) noexcept {
   return std::uint64_t{1} << static_cast<unsigned>(opcode);
 }
@@ -376,7 +380,9 @@ class ServerSession final : public std::enable_shared_from_this<ServerSession> {
                 RetirementCallback retirement_callback,
                 std::atomic<std::size_t>& active_dma_regions,
                 std::atomic<std::size_t>& dma_registrations,
-                std::atomic<std::size_t>& dma_unregistrations)
+                std::atomic<std::size_t>& dma_unregistrations,
+                OwnerHandoffCounter* owner_handoffs,
+                std::size_t owner_handoff_count)
       : runtime_(&runtime),
         transport_(std::move(transport)),
         config_(transport_.config()),
@@ -386,7 +392,9 @@ class ServerSession final : public std::enable_shared_from_this<ServerSession> {
         retirement_callback_(retirement_callback),
         active_dma_regions_(&active_dma_regions),
         dma_registrations_(&dma_registrations),
-        dma_unregistrations_(&dma_unregistrations) {
+        dma_unregistrations_(&dma_unregistrations),
+        owner_handoffs_(owner_handoffs),
+        owner_handoff_count_(owner_handoff_count) {
     lanes_.reserve(config_.lane_count);
     for (std::uint32_t lane = 0; lane < config_.lane_count; ++lane) {
       lanes_.push_back(std::make_unique<LaneState>(
@@ -500,13 +508,23 @@ class ServerSession final : public std::enable_shared_from_this<ServerSession> {
   }
 
   Task<Completion> dispatch(Incoming incoming) {
+    const bool malformed_preferred_lane =
+        has_flag(incoming.descriptor.flags,
+                 DescriptorFlag::has_preferred_lane) ||
+        incoming.descriptor.preferred_lane != kInvalidIpcLane;
     Completion completion{
         .lane = incoming.lane,
         .descriptor = incoming.descriptor,
         .reservation = std::move(incoming.completion),
     };
     completion.descriptor.flags = DescriptorFlag::response;
+    completion.descriptor.preferred_lane = kInvalidIpcLane;
     completion.descriptor.status = 0;
+
+    if (malformed_preferred_lane) {
+      fail(completion, EPROTO);
+      co_return completion;
+    }
 
     auto parsed_result = parse_request(incoming.payload);
     if (!parsed_result) {
@@ -535,6 +553,11 @@ class ServerSession final : public std::enable_shared_from_this<ServerSession> {
       owner = runtime_->owner_for(parsed.request.offset / (32U * 1024U));
     }
     if (!requester_worker_operation && Runtime::current_worker() != owner) {
+      if (incoming.lane >= owner_handoff_count_) {
+        std::terminate();
+      }
+      owner_handoffs_[incoming.lane].value.fetch_add(
+          1, std::memory_order_relaxed);
       auto scheduled = co_await runtime_->schedule_on(owner);
       if (!scheduled) {
         fail(completion, scheduled.error().value());
@@ -636,6 +659,10 @@ class ServerSession final : public std::enable_shared_from_this<ServerSession> {
   static void fail(Completion& completion, int error) noexcept {
     completion.descriptor.status = -detail::errno_error(error).value();
     completion.descriptor.result_length = 0;
+    completion.descriptor.flags = static_cast<DescriptorFlag>(
+        static_cast<std::uint16_t>(completion.descriptor.flags) &
+        ~static_cast<std::uint16_t>(DescriptorFlag::has_preferred_lane));
+    completion.descriptor.preferred_lane = kInvalidIpcLane;
     completion.payload.clear();
     completion.filled_payload_size = 0;
   }
@@ -697,6 +724,39 @@ class ServerSession final : public std::enable_shared_from_this<ServerSession> {
     // operation to the worker that happened to release the preceding permit.
     return runtime_->schedule_on(
         runtime_->owner_for(static_cast<std::uint64_t>(handle.inode)));
+  }
+
+  [[nodiscard]] std::optional<std::uint32_t> preferred_lane_for(
+      std::uint64_t inode) const noexcept {
+    const std::size_t owner = runtime_->owner_for(inode);
+    const std::size_t matching_lanes = std::count_if(
+        lanes_.begin(), lanes_.end(), [owner](const auto& lane) {
+          return lane->owner == owner;
+        });
+    if (matching_lanes == 0) {
+      return std::nullopt;
+    }
+    std::size_t selected = static_cast<std::size_t>(
+        detail::fmix64(inode) % matching_lanes);
+    for (const auto& lane : lanes_) {
+      if (lane->owner != owner) {
+        continue;
+      }
+      if (selected-- == 0) {
+        return lane->lane;
+      }
+    }
+    std::terminate();
+  }
+
+  void advertise_preferred_lane(Completion& completion,
+                                std::uint64_t inode) const noexcept {
+    const auto lane = preferred_lane_for(inode);
+    if (!lane) {
+      return;
+    }
+    completion.descriptor.preferred_lane = *lane;
+    completion.descriptor.flags |= DescriptorFlag::has_preferred_lane;
   }
 
   void queue_completion(Completion completion) noexcept {
@@ -861,6 +921,8 @@ class ServerSession final : public std::enable_shared_from_this<ServerSession> {
       completion.descriptor.result_length = add_handle(
           opened.value(), stored_open_flags(parsed.request.open_flags), false,
           write_durable);
+      advertise_preferred_lane(
+          completion, static_cast<std::uint64_t>(opened.value().inode));
       if (write_durable) {
         completion.descriptor.flags |= DescriptorFlag::write_durable;
       }
@@ -1877,6 +1939,8 @@ class ServerSession final : public std::enable_shared_from_this<ServerSession> {
   std::atomic<std::size_t>* active_dma_regions_{};
   std::atomic<std::size_t>* dma_registrations_{};
   std::atomic<std::size_t>* dma_unregistrations_{};
+  OwnerHandoffCounter* owner_handoffs_{};
+  std::size_t owner_handoff_count_{};
   std::atomic<ServerSession*> retirement_next_{nullptr};
   Runtime::PollRegistration control_registration_;
   std::vector<std::unique_ptr<LaneState>> lanes_;
@@ -1961,7 +2025,10 @@ class Server::Impl {
   Impl(Runtime& runtime, ServerOptions options, ControlServer listener)
       : runtime_(&runtime),
         options_(std::move(options)),
-        listener_(std::move(listener)) {}
+        listener_(std::move(listener)),
+        owner_handoffs_(
+            std::make_unique<OwnerHandoffCounter[]>(options_.lane_count)),
+        owner_handoff_count_(options_.lane_count) {}
 
   ~Impl() { (void)join(); }
 
@@ -2017,6 +2084,11 @@ class Server::Impl {
   }
 
   [[nodiscard]] ServerSessionStats session_stats() const noexcept {
+    std::size_t owner_handoffs = 0;
+    for (std::size_t lane = 0; lane < owner_handoff_count_; ++lane) {
+      owner_handoffs +=
+          owner_handoffs_[lane].value.load(std::memory_order_relaxed);
+    }
     return {
         .active = active_sessions_.load(std::memory_order_acquire),
         .retired = retired_sessions_count_.load(std::memory_order_acquire),
@@ -2025,6 +2097,7 @@ class Server::Impl {
             dma_registrations_.load(std::memory_order_acquire),
         .dma_unregistrations =
             dma_unregistrations_.load(std::memory_order_acquire),
+        .owner_handoffs = owner_handoffs,
     };
   }
 
@@ -2114,7 +2187,8 @@ class Server::Impl {
         auto session = std::make_shared<ServerSession>(
             *runtime_, std::move(transport), options_.filesystem, this,
             &Impl::publish_retirement_entry, active_dma_regions_,
-            dma_registrations_, dma_unregistrations_);
+            dma_registrations_, dma_unregistrations_, owner_handoffs_.get(),
+            owner_handoff_count_);
         sessions_.push_back(session);
         if (const auto start_error = session->start(); start_error) {
           session->request_stop();
@@ -2139,6 +2213,8 @@ class Server::Impl {
   Runtime* runtime_;
   ServerOptions options_;
   ControlServer listener_;
+  std::unique_ptr<OwnerHandoffCounter[]> owner_handoffs_;
+  std::size_t owner_handoff_count_{};
   std::atomic<bool> stop_requested_{false};
   std::atomic<bool> drain_requested_{false};
   std::atomic<int> cleanup_error_{0};
