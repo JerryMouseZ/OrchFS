@@ -549,6 +549,10 @@ extern "C" int orchfs_finish_migration(orchfs_migration_plan* plan,
     return EINVAL;
   }
   if (error == 0 && plan->prepared) {
+    require(device_durability.load(std::memory_order_acquire) !=
+                    ORCHFS_DEVICE_DURABILITY_FLUSH ||
+                device_flush_count.load(std::memory_order_acquire) != 0,
+            "migration mapping was published before the device flush");
     file_state.blocks.front() = ssd_block(2);
   } else if (error != ESTALE) {
     migration_candidate.store(true, std::memory_order_release);
@@ -827,10 +831,31 @@ int main() {
   require(std::equal(pmem.begin(), pmem.begin() + kBlockSize,
                      device.begin() + 2 * kBlockSize),
           "migration device write did not preserve block data");
+  require(device_flush_count.load(std::memory_order_acquire) == 0,
+          "completion-durable migration issued a redundant device flush");
   const auto migrated_bytes = read_file(*runtime, core, kBlockSize);
   require(std::equal(migrated_bytes.begin(), migrated_bytes.end(),
                      pmem.begin()),
           "migrated SSD block readback differed from NVM data");
+
+  reset_virtual(kBlockSize);
+  for (std::size_t offset = 0; offset < kBlockSize; ++offset) {
+    pmem[offset] = static_cast<std::byte>((offset * 43 + 9) % 251);
+  }
+  device_durability.store(ORCHFS_DEVICE_DURABILITY_FLUSH,
+                          std::memory_order_release);
+  migration_candidate.store(true, std::memory_order_release);
+  auto flush_migrated = run(*runtime, core->migrate(1));
+  require(flush_migrated && !flush_migrated.value(),
+          "flush-durable migration queue did not drain");
+  require(device_flush_count.load(std::memory_order_acquire) == 1,
+          "flush-durable migration did not flush exactly once");
+  require(file_state.blocks.front().type == ORCHFS_CORE_SSD_BLOCK,
+          "flush-durable migration did not publish the SSD mapping");
+  const auto flush_migrated_bytes = read_file(*runtime, core, kBlockSize);
+  require(std::equal(flush_migrated_bytes.begin(),
+                     flush_migrated_bytes.end(), pmem.begin()),
+          "flush-durable migration readback differed from NVM data");
 
   auto idle = run(*runtime, core->migrate(1));
   require(idle && !idle.value(), "empty migration queue was not idle");

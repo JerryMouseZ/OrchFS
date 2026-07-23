@@ -183,7 +183,7 @@ int acquire_op_blk_info(root_id_t root_id, int64_t inode,
             blocks[slot] = query_offset_info(root_id, inode, file_block);
         if(required_pages == VLN_SLOT_SUM)
             add_migrate_node(orchfs_migration_state(), blocks + slot,
-                             inode, added);
+                             inode, VLN_SLOT_SUM);
     }
     return 0;
 }

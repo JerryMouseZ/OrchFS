@@ -79,9 +79,9 @@ migrate_info_pt orchfs_migration_state(void)
     return migration_initialized ? &migration : NULL;
 }
 
-static void requeue(const LRU_node_info_t* node)
+static int requeue(const LRU_node_info_t* node)
 {
-    (void)orchfs_async_migration_enqueue_candidate(
+    return orchfs_async_migration_enqueue_candidate(
         node->ino_id, node->offset, node->nvm_page_addr,
         (size_t)(ORCH_BLOCK_SIZE / ORCH_PAGE_SIZE));
 }
@@ -190,6 +190,7 @@ int orchfs_finish_migration(struct orchfs_migration_plan* plan, int error)
 {
     if(plan == NULL)
         return EINVAL;
+    int candidate_retained = 0;
     if(error == 0 && plan->prepared)
     {
         error = change_virnd_to_ssdblk(
@@ -197,8 +198,6 @@ int orchfs_finish_migration(struct orchfs_migration_plan* plan, int error)
             plan->new_ssd_block_id);
         if(error == 0)
         {
-            __atomic_fetch_sub(&migration.nvm_page_used, VLN_SLOT_SUM,
-                               __ATOMIC_ACQ_REL);
             __atomic_fetch_add(&migration.all_mig_blk, 1,
                                __ATOMIC_ACQ_REL);
         }
@@ -208,8 +207,11 @@ int orchfs_finish_migration(struct orchfs_migration_plan* plan, int error)
         if(plan->new_ssd_block_id >= 0)
             release_ssd_block(plan->new_ssd_block_id);
         if(plan->requeue_on_error)
-            requeue(&plan->node);
+            candidate_retained = requeue(&plan->node) == 0;
     }
+    if(!candidate_retained)
+        __atomic_fetch_sub(&migration.nvm_page_used, VLN_SLOT_SUM,
+                           __ATOMIC_ACQ_REL);
     free(plan->block_data);
     free(plan);
     return error;

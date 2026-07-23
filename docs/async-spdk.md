@@ -111,11 +111,10 @@ selected for that request have completed.
 The migration scheduler independently calls `KfsCoroutineCore::migrate()` on
 the same KFS Runtime, outside client SQ/CQ completion. It shares the core's
 range arbitration, allocation, and device interfaces, but it has a separate
-commit sequence. In the current tree, migration awaits device-write completion
-before committing its mapping transaction; unlike the foreground write path,
-it does not add an explicit `device_.flush()` when the selected policy is
-`flush`. The foreground ordering above must therefore not be read as a
-migration durability guarantee.
+commit sequence. Migration awaits device-write completion and, when the
+selected policy is `flush`, an explicit namespace flush before it invokes and
+commits the mapping transaction. A published migrated mapping therefore
+inherits the configured device durability boundary.
 
 ### 5. Completion and return
 

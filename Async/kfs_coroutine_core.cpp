@@ -3029,6 +3029,14 @@ Task<Result<bool>> KfsCoroutineCore::migrate(std::size_t max_operations) {
         error = EIO;
       }
     }
+    if (error == 0 &&
+        impl_->device_.write_durability() == DeviceWriteDurability::flush) {
+      auto flushed = co_await impl_->device_.flush();
+      if (!flushed) {
+        error = flushed.error().value() > 0
+            ? flushed.error().value() : EIO;
+      }
+    }
     if (error == 0) {
       auto transaction_result = LogTransaction::create();
       if (!transaction_result) {
