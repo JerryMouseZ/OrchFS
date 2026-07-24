@@ -2793,22 +2793,23 @@ void exercise_preferred_lane_routing(
       std::perror("exec preferred-lane client");
       _exit(127);
     }
-    bool direct_fallback_observed = true;
+    bool direct_active_observed = true;
     if (mode == "direct") {
-      for (int retry = 0;
-           retry < 5000 && ::access(direct_marker.c_str(), F_OK) != 0;
-           ++retry) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-      }
-      direct_fallback_observed = false;
+      // The server delay hook publishes the active marker while it holds the
+      // first direct request. Its transport gate is already released by then,
+      // so the concurrent second direct call shares the same preferred lane
+      // instead of serializing behind the round trip and falling back.
+      direct_active_observed = false;
       for (int retry = 0; retry < 5000; ++retry) {
-        if (server.session_stats().owner_handoffs ==
-            before + expected_handoffs) {
-          direct_fallback_observed = true;
+        if (::access(direct_marker.c_str(), F_OK) == 0) {
+          direct_active_observed = true;
           break;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
       }
+      // Let the second concurrent direct call reach the shared preferred lane
+      // before releasing the server.
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
       const int release = ::open(direct_release.c_str(),
                                  O_CREAT | O_WRONLY | O_CLOEXEC, 0600);
       require(release >= 0 && ::close(release) == 0,
@@ -2819,9 +2820,9 @@ void exercise_preferred_lane_routing(
             "waitpid preferred-lane client failed");
     require(WIFEXITED(status) && WEXITSTATUS(status) == 0,
             "preferred-lane client process failed");
-    require(direct_fallback_observed,
-            "preferred-lane direct fallback was not observed while the "
-            "preferred gate was held");
+    require(direct_active_observed,
+            "preferred-lane direct call did not reach the server while its "
+            "transport gate was released");
     require(server.session_stats().owner_handoffs ==
                 before + expected_handoffs,
             std::string(mode) +
@@ -2833,7 +2834,7 @@ void exercise_preferred_lane_routing(
                                             std::memory_order_release);
   (void)::unlink(direct_marker.c_str());
   (void)::unlink(direct_release.c_str());
-  run_client_mode("direct", direct_fixture.path, 1);
+  run_client_mode("direct", direct_fixture.path, 0);
   run_client_mode("fallback", direct_fixture.path, 1);
   require(::unlink((root_path + aligned_fixture.path).c_str()) == 0 &&
               ::unlink((root_path + direct_fixture.path).c_str()) == 0,
