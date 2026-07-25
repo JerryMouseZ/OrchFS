@@ -346,6 +346,12 @@ int orchfs_async_server_start(void) {
             return error;
         }
 
+        unsigned idle_park = 1U;
+        if ((error = parse_integer("ORCHFS_KFS_IDLE_PARK", 0U, 1U,
+                                   idle_park)) != 0) {
+            return error;
+        }
+
         std::string endpoint{kDefaultEndpoint};
         if (const char *configured = std::getenv("ORCHFS_ASYNC_ENDPOINT");
             configured != nullptr && *configured != '\0') {
@@ -360,6 +366,7 @@ int orchfs_async_server_start(void) {
         server_options.lane_count = orchfs::async::kMaxIpcWorkerLanes;
         server_options.ring_capacity = ring_capacity;
         server_options.data_slot_size = data_slot_size;
+        server_options.idle_park = idle_park != 0;
         server_options.filesystem = state.filesystem;
         auto server_result = orchfs::async::Server::start(
             *state.runtime, std::move(server_options));

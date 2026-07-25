@@ -34,6 +34,11 @@ export ORCHFS_KFS_WATCHDOG_INTERVAL_MS="0"
 export ORCHFS_KFS_WATCHDOG_STALL_TIMEOUT_MS="30000"
 export ORCHFS_KFS_WATCHDOG_SHUTDOWN_TIMEOUT_MS="30000"
 export ORCHFS_KFS_WATCHDOG_ABORT_ON_SHUTDOWN="0"
+# Idle worker parking. 1 (default) lets a KFS request worker sleep when its
+# lanes are empty and every dispatched request has completed; the first later
+# submission wakes it through the per-lane doorbell. 0 restores constant lane
+# polling.
+export ORCHFS_KFS_IDLE_PARK="1"
 export ORCHFS_IPC_RING_CAPACITY="64"
 export ORCHFS_IPC_DATA_SLOT_SIZE="1048576"
 

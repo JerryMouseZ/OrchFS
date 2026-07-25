@@ -22,6 +22,9 @@ struct RuntimeOptions {
     std::size_t worker_count{0};
     std::vector<unsigned> cpu_set;
     std::size_t spin_before_park{256};
+    // A parked worker rechecks its pollers at least this often, which bounds
+    // the delay of any wakeup that never reached its futex.
+    std::chrono::milliseconds park_timeout{10};
     // External block_on callers may briefly spin before entering the futex
     // wait. Zero keeps the general Runtime default fully blocking.
     std::size_t blocking_spin_count{0};
@@ -62,6 +65,20 @@ public:
     };
 
     using PollFunction = PollState (*)(void* context) noexcept;
+
+    // A worker that finds every poll idle may park on its futex. Before it
+    // sleeps it invokes each poller's optional park guard with ParkAction::arm:
+    // returning idle consents to the park, while busy or progress vetoes it
+    // because the poller observed work that no owner-local notify() announces
+    // (for example a cross-process ring). ParkAction::disarm runs once the
+    // worker resumes and reverses whatever the arm established. A poller
+    // registered without a guard always consents.
+    enum class ParkAction : std::uint8_t {
+        arm,
+        disarm,
+    };
+
+    using ParkGuard = PollState (*)(void* context, ParkAction action) noexcept;
 
     class PollRegistration final {
     public:
@@ -176,13 +193,27 @@ public:
     // an external MPSC queue. No coroutine is created or scheduled.
     [[nodiscard]] bool notify(std::size_t worker) noexcept;
 
+    // Wake a worker whenever an external file descriptor becomes readable. A
+    // runtime-owned thread epolls every registered source, drains it, and
+    // notifies the paired worker. This bridges a cross-process eventfd to a
+    // parked worker without touching the notify() hot path. The bridge thread
+    // is created on first registration; runtimes with no source never spawn it.
+    // The descriptor must be non-blocking because the bridge drains it. The
+    // caller owns it and must unregister it before closing; once
+    // unregister_wake_source() has returned, the bridge no longer touches that
+    // descriptor and closing it is safe.
+    [[nodiscard]] bool register_wake_source(int fd, std::size_t worker) noexcept;
+    void unregister_wake_source(int fd) noexcept;
+
     // Register a non-blocking driver on one worker. The callback is invoked
     // only by that worker and must report whether it has outstanding work so
     // the Runtime does not park while progress still requires active polling.
     // Destroying the registration prevents future callbacks and waits for an
-    // already-running callback to return.
+    // already-running callback to return. An optional park guard lets the
+    // driver arm an external wakeup source and veto the worker's park.
     [[nodiscard]] Result<PollRegistration> register_poller(
-        std::size_t worker, PollFunction function, void* context) noexcept;
+        std::size_t worker, PollFunction function, void* context,
+        ParkGuard park = nullptr) noexcept;
 
     [[nodiscard]] static Runtime* current() noexcept;
     [[nodiscard]] static std::size_t current_worker() noexcept;

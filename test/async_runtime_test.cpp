@@ -22,6 +22,7 @@
 
 #include <pthread.h>
 #include <sched.h>
+#include <sys/eventfd.h>
 #include <sys/wait.h>
 #include <sys/resource.h>
 #include <time.h>
@@ -465,6 +466,226 @@ struct RuntimePollProbe {
     }
 };
 
+struct ParkGuardProbe {
+    Runtime* runtime{};
+    std::size_t worker{};
+    std::atomic<unsigned> polls{0};
+    std::atomic<unsigned> arms{0};
+    std::atomic<unsigned> disarms{0};
+    std::atomic<bool> veto{false};
+    std::atomic<bool> wrong_worker{false};
+    std::atomic<bool> thread_captured{false};
+    pthread_t thread{};
+
+    void observe_worker() noexcept {
+        if (Runtime::current() != runtime ||
+            Runtime::current_worker() != worker) {
+            wrong_worker.store(true, std::memory_order_release);
+        }
+    }
+
+    static Runtime::PollState poll(void* context) noexcept {
+        auto& probe = *static_cast<ParkGuardProbe*>(context);
+        probe.observe_worker();
+        if (!probe.thread_captured.load(std::memory_order_acquire)) {
+            probe.thread = ::pthread_self();
+            probe.thread_captured.store(true, std::memory_order_release);
+        }
+        probe.polls.fetch_add(1, std::memory_order_acq_rel);
+        return Runtime::PollState::idle;
+    }
+
+    static Runtime::PollState park(void* context,
+                                   Runtime::ParkAction action) noexcept {
+        auto& probe = *static_cast<ParkGuardProbe*>(context);
+        probe.observe_worker();
+        if (action == Runtime::ParkAction::disarm) {
+            probe.disarms.fetch_add(1, std::memory_order_acq_rel);
+            return Runtime::PollState::idle;
+        }
+        probe.arms.fetch_add(1, std::memory_order_acq_rel);
+        return probe.veto.load(std::memory_order_acquire)
+                   ? Runtime::PollState::busy
+                   : Runtime::PollState::idle;
+    }
+};
+
+void test_park_guard() {
+    RuntimeOptions options;
+    options.worker_count = 2;
+    options.spin_before_park = 0;
+    auto created = Runtime::create(std::move(options));
+    check(static_cast<bool>(created), "park guard runtime create");
+    auto runtime = std::move(created).value();
+
+    ParkGuardProbe probe{.runtime = runtime.get(), .worker = 1};
+    auto registered = runtime->register_poller(
+        probe.worker, ParkGuardProbe::poll, &probe, ParkGuardProbe::park);
+    check(static_cast<bool>(registered), "park guard poller registration");
+    auto registration = std::move(registered).value();
+
+    wait_until([&] { return probe.thread_captured.load(); },
+               "park guard poller did not run");
+    // The consenting guard arms before every park and disarms on each resume;
+    // the bounded park timeout keeps that cycle turning.
+    wait_until([&] {
+        return probe.arms.load() >= 1 && probe.disarms.load() >= 1;
+    }, "park guard did not arm and disarm around a park");
+    check(!probe.wrong_worker.load(), "park guard ran on wrong worker");
+
+    const pthread_t worker_thread = probe.thread;
+    const unsigned arms_before = probe.arms.load();
+    const unsigned disarms_before = probe.disarms.load();
+    const auto consent_before = thread_cpu_time(worker_thread);
+    std::this_thread::sleep_for(200ms);
+    const auto consent_after = thread_cpu_time(worker_thread);
+    check(consent_after - consent_before < 50ms,
+          "consenting worker busy-spun instead of parking");
+    check(probe.arms.load() > arms_before && probe.disarms.load() > disarms_before,
+          "consenting worker did not re-arm and disarm across parks");
+
+    // A vetoing guard must keep its worker awake and polling.
+    probe.veto.store(true, std::memory_order_release);
+    check(runtime->notify(probe.worker), "park guard veto wake");
+    std::this_thread::sleep_for(20ms);
+    const unsigned polls_before = probe.polls.load();
+    const auto veto_before = thread_cpu_time(worker_thread);
+    std::this_thread::sleep_for(200ms);
+    const auto veto_after = thread_cpu_time(worker_thread);
+    check(veto_after - veto_before > 50ms,
+          "vetoing worker parked instead of polling");
+    check(probe.polls.load() - polls_before > 1000,
+          "vetoing worker stopped polling");
+
+    registration.reset();
+    check(static_cast<bool>(runtime->join()), "park guard runtime join");
+}
+
+struct WakeSourceProbe {
+    Runtime* runtime{};
+    std::size_t partner{};
+    std::atomic<unsigned> polls{0};
+    std::atomic<unsigned> arms{0};
+    std::atomic<bool> handoff_requested{false};
+
+    static Runtime::PollState poll_target(void* context) noexcept {
+        auto& probe = *static_cast<WakeSourceProbe*>(context);
+        probe.polls.fetch_add(1, std::memory_order_acq_rel);
+        return Runtime::PollState::idle;
+    }
+
+    // Stands in for a device submission handed to a qpair that another worker
+    // owns: the work is published on this worker and the owner is notified.
+    static Runtime::PollState poll_submitter(void* context) noexcept {
+        auto& probe = *static_cast<WakeSourceProbe*>(context);
+        if (probe.handoff_requested.exchange(false, std::memory_order_acq_rel)) {
+            (void)probe.runtime->notify(probe.partner);
+            return Runtime::PollState::progress;
+        }
+        return Runtime::PollState::idle;
+    }
+
+    static Runtime::PollState park(void* context,
+                                   Runtime::ParkAction action) noexcept {
+        auto& probe = *static_cast<WakeSourceProbe*>(context);
+        if (action == Runtime::ParkAction::arm) {
+            probe.arms.fetch_add(1, std::memory_order_acq_rel);
+        }
+        return Runtime::PollState::idle;
+    }
+};
+
+// Waits without sleeping so the measurement reflects the wakeup itself rather
+// than a polling interval. Returns the elapsed time even on timeout.
+template <typename Predicate>
+[[nodiscard]] std::chrono::nanoseconds spin_until(
+    Predicate&& predicate, std::chrono::nanoseconds limit) {
+    const auto start = std::chrono::steady_clock::now();
+    for (;;) {
+        const auto elapsed = std::chrono::steady_clock::now() - start;
+        if (predicate() || elapsed >= limit) {
+            return elapsed;
+        }
+    }
+}
+
+// Catches the worker on the way into a fresh park so the measurement that
+// follows has the whole park timeout left to run against.
+void wait_for_fresh_park(WakeSourceProbe& probe, std::string_view message) {
+    const unsigned arms_before = probe.arms.load(std::memory_order_acquire);
+    wait_until(
+        [&] { return probe.arms.load(std::memory_order_acquire) > arms_before; },
+        message);
+}
+
+void test_wake_source() {
+    // The park timeout bounds every lost wakeup, so a broken doorbell shows up
+    // only as latency. Stretching that timeout well past the scheduling noise
+    // of a working wakeup keeps the two apart even on a loaded machine.
+    constexpr auto kParkTimeout = 200ms;
+    constexpr auto kPromptLimit = kParkTimeout / 4;
+
+    RuntimeOptions options;
+    options.worker_count = 2;
+    options.spin_before_park = 0;
+    options.park_timeout = kParkTimeout;
+    auto created = Runtime::create(std::move(options));
+    check(static_cast<bool>(created), "wake source runtime create");
+    auto runtime = std::move(created).value();
+
+    const int doorbell = ::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    check(doorbell >= 0, "wake source eventfd create");
+
+    WakeSourceProbe target{.runtime = runtime.get()};
+    WakeSourceProbe submitter{.runtime = runtime.get(), .partner = 1};
+    auto target_registered = runtime->register_poller(
+        1, WakeSourceProbe::poll_target, &target, WakeSourceProbe::park);
+    check(static_cast<bool>(target_registered), "wake source poller register");
+    auto target_registration = std::move(target_registered).value();
+    auto submitter_registered = runtime->register_poller(
+        0, WakeSourceProbe::poll_submitter, &submitter, WakeSourceProbe::park);
+    check(static_cast<bool>(submitter_registered),
+          "wake source submitter register");
+    auto submitter_registration = std::move(submitter_registered).value();
+
+    check(runtime->register_wake_source(doorbell, 1),
+          "wake source registration");
+
+    for (unsigned attempt = 0; attempt < 4; ++attempt) {
+        wait_for_fresh_park(target, "wake source park before doorbell");
+        const unsigned polls_before = target.polls.load();
+        constexpr std::uint64_t one = 1;
+        check(::write(doorbell, &one, sizeof(one)) ==
+                  static_cast<ssize_t>(sizeof(one)),
+              "doorbell write");
+        const auto latency = spin_until(
+            [&] { return target.polls.load() > polls_before; },
+            2 * kParkTimeout);
+        check(latency < kPromptLimit,
+              "doorbell wake fell back to the park timeout");
+    }
+
+    // A parked worker must also be reachable from another worker's poller,
+    // which is how a cross-worker device submission reaches its qpair owner.
+    for (unsigned attempt = 0; attempt < 4; ++attempt) {
+        wait_for_fresh_park(target, "wake source park before handoff");
+        const unsigned polls_before = target.polls.load();
+        submitter.handoff_requested.store(true, std::memory_order_release);
+        check(runtime->notify(0), "cross-worker submitter wake");
+        const auto latency = spin_until(
+            [&] { return target.polls.load() > polls_before; },
+            2 * kParkTimeout);
+        check(latency < kPromptLimit,
+              "cross-worker wake fell back to the park timeout");
+    }
+
+    runtime->unregister_wake_source(doorbell);
+    check(::close(doorbell) == 0, "wake source eventfd close");
+    target_registration.reset();
+    submitter_registration.reset();
+    check(static_cast<bool>(runtime->join()), "wake source runtime join");
+}
+
 struct DrainWakeProbe {
     Runtime* runtime{};
     ExternalResume* owner_local_external{};
@@ -900,6 +1121,8 @@ int main() {
     test_mpsc_inbox();
     test_targeted_runtime_wakeups();
     test_runtime_watchdog();
+    test_park_guard();
+    test_wake_source();
 
     const auto release_error =
         std::make_error_code(std::errc::operation_canceled);

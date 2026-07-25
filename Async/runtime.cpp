@@ -16,6 +16,8 @@
 #include <thread>
 #include <unordered_map>
 #include <linux/futex.h>
+#include <sys/epoll.h>
+#include <sys/eventfd.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 #include <utility>
@@ -171,17 +173,6 @@ void futex_wake(std::atomic<std::uint32_t>& epoch, int count) noexcept {
 }
 
 void futex_wait_for(std::atomic<std::uint32_t>& epoch,
-                    std::uint32_t observed) noexcept {
-    static_assert(std::atomic<std::uint32_t>::is_always_lock_free);
-    constexpr struct timespec timeout {
-        .tv_sec = 0,
-        .tv_nsec = 10'000'000,
-    };
-    (void)::syscall(SYS_futex, reinterpret_cast<std::uint32_t*>(&epoch),
-                    FUTEX_WAIT_PRIVATE, observed, &timeout, nullptr, 0);
-}
-
-void futex_wait_for(std::atomic<std::uint32_t>& epoch,
                     std::uint32_t observed,
                     std::chrono::milliseconds duration) noexcept {
     static_assert(std::atomic<std::uint32_t>::is_always_lock_free);
@@ -195,6 +186,20 @@ void futex_wait_for(std::atomic<std::uint32_t>& epoch,
     };
     (void)::syscall(SYS_futex, reinterpret_cast<std::uint32_t*>(&epoch),
                     FUTEX_WAIT_PRIVATE, observed, &timeout, nullptr, 0);
+}
+
+// The wake bridge packs a source table slot and its generation into the epoll
+// data word rather than the descriptor itself: a token dequeued before an
+// unregistration must not resolve to a descriptor number that has since been
+// closed and reused. The all-ones token is reserved for the bridge stop
+// eventfd; a real slot index never reaches that value.
+constexpr std::uint64_t kWakeBridgeStopToken = ~std::uint64_t{0};
+constexpr std::uint64_t kWakeSlotMask = 0xFFFFFFFFULL;
+
+[[nodiscard]] std::uint64_t pack_wake_token(std::size_t slot,
+                                            std::uint32_t generation) noexcept {
+    return (static_cast<std::uint64_t>(generation) << 32) |
+           (static_cast<std::uint64_t>(slot) & kWakeSlotMask);
 }
 
 } // namespace
@@ -216,6 +221,7 @@ struct Runtime::PollRegistration::State {
     Runtime* runtime{};
     std::size_t worker{detail::no_worker};
     PollFunction function{};
+    ParkGuard park{};
     void* context{};
     std::atomic<std::uint8_t> lifecycle{kActive};
     std::shared_ptr<Quiescence> quiescence;
@@ -501,6 +507,9 @@ struct Runtime::Impl {
     Runtime* runtime{nullptr};
     RuntimeOptions options;
     std::vector<unsigned> cpus;
+    // The process affinity mask sampled before any worker was pinned. Threads
+    // the Runtime creates from a worker are restored to it.
+    std::vector<unsigned> host_cpus;
     std::vector<std::unique_ptr<Worker>> workers;
 
     std::atomic<bool> accepting{true};
@@ -530,6 +539,25 @@ struct Runtime::Impl {
     std::atomic<bool> watchdog_stop{false};
     std::atomic<std::uint32_t> watchdog_wake_epoch{0};
 
+    struct WakeSource {
+        int fd{-1};
+        std::size_t worker{detail::no_worker};
+        std::uint32_t generation{0};
+        bool active{false};
+    };
+
+    std::atomic<bool> wake_bridge_ready{false};
+    std::atomic_flag wake_bridge_init = ATOMIC_FLAG_INIT;
+    // Guards the source table and wake_epoll_fd, and is held across the
+    // bridge's drain of a source. An unregistration therefore cannot return
+    // while the bridge still holds that descriptor, and the caller is free to
+    // close it as soon as unregister_wake_source() returns.
+    std::atomic_flag wake_sources_lock = ATOMIC_FLAG_INIT;
+    std::vector<WakeSource> wake_sources;
+    int wake_epoll_fd{-1};
+    int wake_stop_fd{-1};
+    std::thread wake_bridge_thread;
+
     void wake_worker(std::size_t worker_index) noexcept {
         auto& epoch = workers[worker_index]->quiescence->wake_epoch;
         epoch.fetch_add(1, std::memory_order_release);
@@ -545,6 +573,207 @@ struct Runtime::Impl {
         for (std::size_t worker_index = 0; worker_index < workers.size();
              ++worker_index) {
             wake_worker(worker_index);
+        }
+    }
+
+    // Created on first register_wake_source(). A runtime that never registers a
+    // source keeps this asleep and unspawned.
+    [[nodiscard]] bool ensure_wake_bridge() noexcept {
+        if (wake_bridge_ready.load(std::memory_order_acquire)) {
+            return true;
+        }
+        detail::AtomicFlagGuard guard(wake_bridge_init);
+        if (wake_bridge_ready.load(std::memory_order_acquire)) {
+            return true;
+        }
+        const int epoll_fd = ::epoll_create1(EPOLL_CLOEXEC);
+        if (epoll_fd < 0) {
+            return false;
+        }
+        const int stop_fd = ::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+        if (stop_fd < 0) {
+            ::close(epoll_fd);
+            return false;
+        }
+        epoll_event event{};
+        event.events = EPOLLIN;
+        event.data.u64 = kWakeBridgeStopToken;
+        if (::epoll_ctl(epoll_fd, EPOLL_CTL_ADD, stop_fd, &event) != 0) {
+            ::close(stop_fd);
+            ::close(epoll_fd);
+            return false;
+        }
+        {
+            detail::AtomicFlagGuard sources_guard(wake_sources_lock);
+            wake_epoll_fd = epoll_fd;
+            wake_stop_fd = stop_fd;
+        }
+        try {
+            wake_bridge_thread = std::thread([this] { wake_bridge_loop(); });
+        } catch (...) {
+            detail::AtomicFlagGuard sources_guard(wake_sources_lock);
+            wake_epoll_fd = -1;
+            wake_stop_fd = -1;
+            ::close(stop_fd);
+            ::close(epoll_fd);
+            return false;
+        }
+        if (!unpin_wake_bridge()) {
+            stop_wake_bridge();
+            return false;
+        }
+        wake_bridge_ready.store(true, std::memory_order_release);
+        return true;
+    }
+
+    // The first registration usually arrives from a worker, so a freshly
+    // created bridge inherits that worker's single-CPU mask and then competes
+    // for the core it has to wake. Restore the mask the process carried before
+    // any worker was pinned.
+    [[nodiscard]] bool unpin_wake_bridge() noexcept {
+        cpu_set_t mask;
+        CPU_ZERO(&mask);
+        for (const unsigned cpu : host_cpus) {
+            CPU_SET(cpu, &mask);
+        }
+        return ::pthread_setaffinity_np(wake_bridge_thread.native_handle(),
+                                        sizeof(mask), &mask) == 0;
+    }
+
+    void stop_wake_bridge() noexcept {
+        if (wake_bridge_thread.joinable()) {
+            // A stop the bridge never observes leaves the join below waiting
+            // forever, so an interrupted write is retried.
+            constexpr std::uint64_t one = 1;
+            for (;;) {
+                const ssize_t written = ::write(wake_stop_fd, &one, sizeof(one));
+                if (written == static_cast<ssize_t>(sizeof(one)) ||
+                    errno != EINTR) {
+                    break;
+                }
+            }
+            wake_bridge_thread.join();
+        }
+        // The bridge has exited, so the table and the epoll descriptor are
+        // released without racing a drain. Later unregistrations observe the
+        // cleared descriptor under the same lock and do nothing.
+        detail::AtomicFlagGuard guard(wake_sources_lock);
+        wake_sources.clear();
+        if (wake_stop_fd >= 0) {
+            ::close(wake_stop_fd);
+            wake_stop_fd = -1;
+        }
+        if (wake_epoll_fd >= 0) {
+            ::close(wake_epoll_fd);
+            wake_epoll_fd = -1;
+        }
+    }
+
+    [[nodiscard]] bool add_wake_source(int fd, std::size_t worker) noexcept {
+        detail::AtomicFlagGuard guard(wake_sources_lock);
+        if (wake_epoll_fd < 0) {
+            return false;
+        }
+        std::size_t slot = wake_sources.size();
+        for (std::size_t index = 0; index < slot; ++index) {
+            if (!wake_sources[index].active) {
+                slot = index;
+                break;
+            }
+        }
+        if (slot == wake_sources.size()) {
+            try {
+                wake_sources.emplace_back();
+            } catch (const std::bad_alloc&) {
+                return false;
+            }
+        }
+        auto& source = wake_sources[slot];
+        epoll_event event{};
+        event.events = EPOLLIN;
+        event.data.u64 = pack_wake_token(slot, source.generation);
+        if (::epoll_ctl(wake_epoll_fd, EPOLL_CTL_ADD, fd, &event) != 0) {
+            return false;
+        }
+        source.fd = fd;
+        source.worker = worker;
+        source.active = true;
+        return true;
+    }
+
+    void remove_wake_source(int fd) noexcept {
+        detail::AtomicFlagGuard guard(wake_sources_lock);
+        if (wake_epoll_fd < 0) {
+            return;
+        }
+        for (auto& source : wake_sources) {
+            if (!source.active || source.fd != fd) {
+                continue;
+            }
+            (void)::epoll_ctl(wake_epoll_fd, EPOLL_CTL_DEL, fd, nullptr);
+            source.active = false;
+            source.fd = -1;
+            source.worker = detail::no_worker;
+            // Retires every token the bridge may already have dequeued for
+            // this slot, including one naming a descriptor number that the
+            // caller is about to close.
+            ++source.generation;
+            return;
+        }
+    }
+
+    void wake_bridge_loop() noexcept {
+        std::array<epoll_event, 64> events{};
+        for (;;) {
+            const int count = ::epoll_wait(
+                wake_epoll_fd, events.data(),
+                static_cast<int>(events.size()), -1);
+            if (count < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                return;
+            }
+            for (int index = 0; index < count; ++index) {
+                const std::uint64_t token = events[index].data.u64;
+                if (token == kWakeBridgeStopToken) {
+                    return;
+                }
+                const std::size_t worker = drain_wake_slot(token);
+                if (worker < workers.size()) {
+                    wake_worker(worker);
+                }
+            }
+        }
+    }
+
+    // Drains a still-registered source and reports its owner. A token whose
+    // slot has been reused or retired resolves to no owner and its descriptor
+    // is never touched.
+    [[nodiscard]] std::size_t drain_wake_slot(std::uint64_t token) noexcept {
+        const auto slot = static_cast<std::size_t>(token & kWakeSlotMask);
+        const auto generation = static_cast<std::uint32_t>(token >> 32);
+        detail::AtomicFlagGuard guard(wake_sources_lock);
+        if (slot >= wake_sources.size()) {
+            return detail::no_worker;
+        }
+        const auto& source = wake_sources[slot];
+        if (!source.active || source.generation != generation) {
+            return detail::no_worker;
+        }
+        drain_wake_source(source.fd);
+        return source.worker;
+    }
+
+    static void drain_wake_source(int fd) noexcept {
+        for (;;) {
+            std::uint64_t value = 0;
+            const ssize_t result = ::read(fd, &value, sizeof(value));
+            if (result == static_cast<ssize_t>(sizeof(value)) ||
+                (result < 0 && errno == EINTR)) {
+                continue;
+            }
+            return;
         }
     }
 
@@ -849,6 +1078,40 @@ struct Runtime::Impl {
         return aggregate;
     }
 
+    // Invoked only on the park path. Every active guard arms its external
+    // wakeup source and reports whether the worker may still sleep. Arming the
+    // remaining guards after a veto keeps the disarm pass symmetric.
+    [[nodiscard]] bool arm_park_services(std::size_t worker_index) noexcept {
+        bool may_park = true;
+        const auto* pollers = workers[worker_index]->pollers.load(
+            std::memory_order_acquire);
+        for (const auto& poller : *pollers) {
+            if (poller->park == nullptr ||
+                (poller->lifecycle.load(std::memory_order_acquire) &
+                 PollRegistration::State::kActive) == 0U) {
+                continue;
+            }
+            if (poller->park(poller->context, ParkAction::arm) !=
+                PollState::idle) {
+                may_park = false;
+            }
+        }
+        return may_park;
+    }
+
+    void disarm_park_services(std::size_t worker_index) noexcept {
+        const auto* pollers = workers[worker_index]->pollers.load(
+            std::memory_order_acquire);
+        for (const auto& poller : *pollers) {
+            if (poller->park == nullptr ||
+                (poller->lifecycle.load(std::memory_order_acquire) &
+                 PollRegistration::State::kActive) == 0U) {
+                continue;
+            }
+            (void)poller->park(poller->context, ParkAction::disarm);
+        }
+    }
+
     void reclaim_poller_generations(std::size_t worker_index) noexcept {
         auto& worker = *workers[worker_index];
         // Registration changes are rare, while this runs on every busy-poll
@@ -960,7 +1223,14 @@ struct Runtime::Impl {
             }
 
             spins = 0;
-            futex_wait_for(worker.quiescence->wake_epoch, observed_wake);
+            // A poller may hold a wakeup source that no owner-local notify()
+            // rings, such as a cross-process submission ring. Let each guard arm
+            // that source and veto the park, then reverse the arming on resume.
+            if (arm_park_services(worker_index)) {
+                futex_wait_for(worker.quiescence->wake_epoch, observed_wake,
+                               options.park_timeout);
+            }
+            disarm_park_services(worker_index);
         }
 
         tls_pin_depth = 0;
@@ -982,7 +1252,8 @@ Runtime::Runtime(std::unique_ptr<Impl> impl) noexcept
 Result<std::unique_ptr<Runtime::Impl>> Runtime::make_impl(
     RuntimeOptions options) {
     try {
-        if (options.watchdog_interval.count() < 0 ||
+        if (options.park_timeout.count() <= 0 ||
+            options.watchdog_interval.count() < 0 ||
             options.watchdog_stall_timeout.count() < 0 ||
             options.watchdog_shutdown_timeout.count() < 0 ||
             (options.watchdog_interval.count() != 0 &&
@@ -1029,6 +1300,7 @@ Result<std::unique_ptr<Runtime::Impl>> Runtime::make_impl(
 
         auto impl = std::make_unique<Impl>(std::move(options));
         impl->cpus = impl->options.cpu_set;
+        impl->host_cpus = std::move(available);
         impl->workers.reserve(impl->options.worker_count);
         for (std::size_t i = 0; i < impl->options.worker_count; ++i) {
             impl->workers.push_back(std::make_unique<Impl::Worker>());
@@ -1277,6 +1549,8 @@ Result<void> Runtime::join() noexcept {
     if (impl_->watchdog_thread.joinable()) {
         impl_->watchdog_thread.join();
     }
+    // Every worker has exited, so no further wake source can be registered.
+    impl_->stop_wake_bridge();
     impl_->running.store(false, std::memory_order_release);
     impl_->joined.store(true, std::memory_order_release);
     impl_->joined.notify_all();
@@ -1295,7 +1569,8 @@ Result<unsigned> Runtime::worker_cpu(std::size_t worker) const noexcept {
 }
 
 Result<Runtime::PollRegistration> Runtime::register_poller(
-    std::size_t worker, PollFunction function, void* context) noexcept {
+    std::size_t worker, PollFunction function, void* context,
+    ParkGuard park) noexcept {
     if (worker >= impl_->workers.size()) {
         return Result<PollRegistration>::failure(Errc::invalid_worker);
     }
@@ -1313,6 +1588,7 @@ Result<Runtime::PollRegistration> Runtime::register_poller(
         state->runtime = this;
         state->worker = worker;
         state->function = function;
+        state->park = park;
         state->context = context;
 
         auto& target = *impl_->workers[worker];
@@ -1380,6 +1656,25 @@ bool Runtime::notify(std::size_t worker) noexcept {
     // exactly the worker that can consume it.
     impl_->wake_worker(worker);
     return true;
+}
+
+bool Runtime::register_wake_source(int fd, std::size_t worker) noexcept {
+    if (fd < 0 || worker >= impl_->workers.size() ||
+        !impl_->running.load(std::memory_order_acquire) ||
+        impl_->joined.load(std::memory_order_acquire)) {
+        return false;
+    }
+    if (!impl_->ensure_wake_bridge()) {
+        return false;
+    }
+    return impl_->add_wake_source(fd, worker);
+}
+
+void Runtime::unregister_wake_source(int fd) noexcept {
+    if (fd < 0 || !impl_->wake_bridge_ready.load(std::memory_order_acquire)) {
+        return;
+    }
+    impl_->remove_wake_source(fd);
 }
 
 Runtime* Runtime::current() noexcept {

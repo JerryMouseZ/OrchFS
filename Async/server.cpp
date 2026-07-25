@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstring>
 #include <fcntl.h>
 #include <limits>
@@ -382,7 +383,7 @@ class ServerSession final : public std::enable_shared_from_this<ServerSession> {
                 std::atomic<std::size_t>& dma_registrations,
                 std::atomic<std::size_t>& dma_unregistrations,
                 OwnerHandoffCounter* owner_handoffs,
-                std::size_t owner_handoff_count)
+                std::size_t owner_handoff_count, bool idle_park)
       : runtime_(&runtime),
         transport_(std::move(transport)),
         config_(transport_.config()),
@@ -394,7 +395,8 @@ class ServerSession final : public std::enable_shared_from_this<ServerSession> {
         dma_registrations_(&dma_registrations),
         dma_unregistrations_(&dma_unregistrations),
         owner_handoffs_(owner_handoffs),
-        owner_handoff_count_(owner_handoff_count) {
+        owner_handoff_count_(owner_handoff_count),
+        idle_park_(idle_park) {
     lanes_.reserve(config_.lane_count);
     for (std::uint32_t lane = 0; lane < config_.lane_count; ++lane) {
       lanes_.push_back(std::make_unique<LaneState>(
@@ -405,6 +407,7 @@ class ServerSession final : public std::enable_shared_from_this<ServerSession> {
   ~ServerSession() {
     request_stop();
     join();
+    unregister_doorbell();
   }
 
   std::error_code start() noexcept {
@@ -419,9 +422,17 @@ class ServerSession final : public std::enable_shared_from_this<ServerSession> {
       active_dma_regions_->fetch_add(1, std::memory_order_relaxed);
       dma_registrations_->fetch_add(1, std::memory_order_relaxed);
     }
+    // Arm the doorbell before any lane poller so a worker that parks
+    // immediately still has its submission eventfd watched. A lane left
+    // without one would fall back to the park timeout on every submission, so
+    // the failure ends the session instead of silently degrading it.
+    if (const auto doorbell_error = register_doorbell(); doorbell_error) {
+      return doorbell_error;
+    }
     for (auto& lane : lanes_) {
       auto registration = runtime_->register_poller(
-          lane->owner, &ServerSession::poll_lane, lane.get());
+          lane->owner, &ServerSession::poll_lane, lane.get(),
+          idle_park_ ? &ServerSession::park_lane : nullptr);
       if (!registration) {
         const auto error = registration.error();
         for (auto& registered_lane : lanes_) {
@@ -432,7 +443,8 @@ class ServerSession final : public std::enable_shared_from_this<ServerSession> {
       lane->registration = std::move(registration).value();
     }
     auto registration = runtime_->register_poller(
-        control_owner_, &ServerSession::poll_control, this);
+        control_owner_, &ServerSession::poll_control, this,
+        idle_park_ ? &ServerSession::park_control : nullptr);
     if (!registration) {
       const auto error = registration.error();
       for (auto& lane : lanes_) {
@@ -1637,6 +1649,13 @@ class ServerSession final : public std::enable_shared_from_this<ServerSession> {
     }
     closing_.store(true, std::memory_order_release);
     stop_after_flush_.store(true, std::memory_order_release);
+    // A parked lane worker observes stop_after_flush_ only when it next polls.
+    // Wake every owner so a graceful shutdown drains without waiting for the
+    // bounded park timeout.
+    for (const auto& lane : lanes_) {
+      (void)runtime_->notify(lane->owner);
+    }
+    (void)runtime_->notify(control_owner_);
     co_return completion;
   }
 
@@ -1823,6 +1842,63 @@ class ServerSession final : public std::enable_shared_from_this<ServerSession> {
     return progress;
   }
 
+  std::error_code register_doorbell() noexcept {
+    if (!idle_park_) {
+      return {};
+    }
+    // Marked up front so a failure part-way through still releases the
+    // sources already handed to the runtime.
+    doorbell_registered_.store(true, std::memory_order_release);
+    for (const auto& lane : lanes_) {
+      const int fd = transport_.submission_event_fd(lane->lane);
+      if (fd < 0) {
+        continue;
+      }
+      if (!runtime_->register_wake_source(fd, lane->owner)) {
+        unregister_doorbell();
+        return std::make_error_code(std::errc::io_error);
+      }
+    }
+    return {};
+  }
+
+  void unregister_doorbell() noexcept {
+    if (!doorbell_registered_.exchange(false, std::memory_order_acq_rel)) {
+      return;
+    }
+    for (const auto& lane : lanes_) {
+      const int fd = transport_.submission_event_fd(lane->lane);
+      if (fd < 0) {
+        continue;
+      }
+      runtime_->unregister_wake_source(fd);
+    }
+  }
+
+  static Runtime::PollState park_lane(void* context,
+                                      Runtime::ParkAction action) noexcept {
+    auto& lane = *static_cast<LaneState*>(context);
+    return lane.session->arm_lane_park(lane, action);
+  }
+
+  Runtime::PollState arm_lane_park(LaneState& lane,
+                                   Runtime::ParkAction action) noexcept {
+    if (action == Runtime::ParkAction::disarm) {
+      transport_.disarm_submission_wait(lane.lane);
+      return Runtime::PollState::idle;
+    }
+    if (lane.drained.load(std::memory_order_acquire)) {
+      return Runtime::PollState::idle;
+    }
+    if (stop_requested_.load(std::memory_order_acquire) ||
+        stop_after_flush_.load(std::memory_order_acquire)) {
+      return Runtime::PollState::busy;
+    }
+    bool should_wait = false;
+    (void)transport_.prepare_submission_wait(lane.lane, should_wait);
+    return should_wait ? Runtime::PollState::idle : Runtime::PollState::busy;
+  }
+
   static Runtime::PollState poll_lane(void* context) noexcept {
     auto& lane = *static_cast<LaneState*>(context);
     return lane.session->poll_lane_once(lane);
@@ -1870,8 +1946,16 @@ class ServerSession final : public std::enable_shared_from_this<ServerSession> {
     if (progress) {
       return Runtime::PollState::progress;
     }
-    // The peer eventfd is distinct from the Runtime wake word. Every active
-    // lane therefore stays hot until control asks it to drain.
+    // A submission arrives from a separate process, so only the doorbell can
+    // announce it to a parked worker. Report idle once the submission ring is
+    // empty, every dispatched request has completed, and no completion is left
+    // to publish; the park guard then arms the doorbell before the worker
+    // sleeps.
+    if (idle_park_ && !transport_.submission_ready(lane.lane) &&
+        lane.inflight.load(std::memory_order_acquire) == 0 &&
+        completions_empty(lane)) {
+      return Runtime::PollState::idle;
+    }
     return Runtime::PollState::busy;
   }
 
@@ -1879,24 +1963,64 @@ class ServerSession final : public std::enable_shared_from_this<ServerSession> {
     return static_cast<ServerSession*>(context)->poll_control_once();
   }
 
+  static Runtime::PollState park_control(void* context,
+                                         Runtime::ParkAction action) noexcept {
+    if (action == Runtime::ParkAction::disarm) {
+      // The guard and poll_control_once both run on the control owner, so this
+      // resume marker needs no synchronization.
+      static_cast<ServerSession*>(context)->health_poll_after_park_ = true;
+    }
+    // Control carries no wakeup source of its own and always consents.
+    return Runtime::PollState::idle;
+  }
+
+  // A spinning control worker reaches the poll-count throttle within
+  // microseconds, so that throttle alone governs its probe rate and keeps the
+  // clock off the hot path. A parked worker polls only once per park timeout
+  // and would stretch the same throttle to seconds, so it consults the clock
+  // when it resumes and probes once the interval has elapsed.
+  [[nodiscard]] bool health_probe_due() noexcept {
+    constexpr std::uint32_t kHealthPollMask = 1023;
+    constexpr std::chrono::milliseconds kHealthPollInterval{20};
+    if ((++health_poll_ticks_ & kHealthPollMask) == 0) {
+      last_health_poll_ = std::chrono::steady_clock::now();
+      return true;
+    }
+    if (!health_poll_after_park_) {
+      return false;
+    }
+    health_poll_after_park_ = false;
+    const auto now = std::chrono::steady_clock::now();
+    if (now - last_health_poll_ < kHealthPollInterval) {
+      return false;
+    }
+    last_health_poll_ = now;
+    return true;
+  }
+
   Runtime::PollState poll_control_once() noexcept {
     if (finished_.load(std::memory_order_acquire)) {
       return Runtime::PollState::idle;
     }
     bool progress = false;
-    constexpr std::uint32_t kHealthPollMask = 1023;
-    if ((++health_poll_ticks_ & kHealthPollMask) == 0) {
-      if (!transport_.peer_alive()) {
-        request_stop();
-        progress = true;
-      }
+    if (health_probe_due() && !transport_.peer_alive()) {
+      request_stop();
+      progress = true;
     }
     const bool forced_stop = stop_requested_.load(std::memory_order_acquire);
     const bool stopping = forced_stop ||
                           stop_after_flush_.load(std::memory_order_acquire);
     if (!stopping) {
-      return progress ? Runtime::PollState::progress
-                      : Runtime::PollState::busy;
+      if (progress) {
+        return Runtime::PollState::progress;
+      }
+      // The control lane produces no local work while the session is idle.
+      // Report idle so its worker can park; request completions, drain markers,
+      // stop, and drain requests all wake it through a notify, while the
+      // periodic health poll continues over the bounded park timeout.
+      return (idle_park_ && inflight_.load(std::memory_order_acquire) == 0)
+                 ? Runtime::PollState::idle
+                 : Runtime::PollState::busy;
     }
     const bool all_drained = std::all_of(
         lanes_.begin(), lanes_.end(), [](const auto& lane) {
@@ -1941,6 +2065,8 @@ class ServerSession final : public std::enable_shared_from_this<ServerSession> {
   std::atomic<std::size_t>* dma_unregistrations_{};
   OwnerHandoffCounter* owner_handoffs_{};
   std::size_t owner_handoff_count_{};
+  bool idle_park_{};
+  std::atomic<bool> doorbell_registered_{false};
   std::atomic<ServerSession*> retirement_next_{nullptr};
   Runtime::PollRegistration control_registration_;
   std::vector<std::unique_ptr<LaneState>> lanes_;
@@ -1961,6 +2087,8 @@ class ServerSession final : public std::enable_shared_from_this<ServerSession> {
   std::atomic<std::shared_ptr<const HandleMap>> handles_{
       std::make_shared<const HandleMap>()};
   std::uint32_t health_poll_ticks_{};
+  bool health_poll_after_park_{false};
+  std::chrono::steady_clock::time_point last_health_poll_{};
 
   friend DetachedTask run_request(std::shared_ptr<ServerSession>, Incoming);
   friend Task<void> run_session_cleanup(std::shared_ptr<ServerSession>);
@@ -2028,7 +2156,8 @@ class Server::Impl {
         listener_(std::move(listener)),
         owner_handoffs_(
             std::make_unique<OwnerHandoffCounter[]>(options_.lane_count)),
-        owner_handoff_count_(options_.lane_count) {}
+        owner_handoff_count_(options_.lane_count),
+        idle_park_(options_.idle_park) {}
 
   ~Impl() { (void)join(); }
 
@@ -2188,7 +2317,7 @@ class Server::Impl {
             *runtime_, std::move(transport), options_.filesystem, this,
             &Impl::publish_retirement_entry, active_dma_regions_,
             dma_registrations_, dma_unregistrations_, owner_handoffs_.get(),
-            owner_handoff_count_);
+            owner_handoff_count_, idle_park_);
         sessions_.push_back(session);
         if (const auto start_error = session->start(); start_error) {
           session->request_stop();
@@ -2215,6 +2344,7 @@ class Server::Impl {
   ControlServer listener_;
   std::unique_ptr<OwnerHandoffCounter[]> owner_handoffs_;
   std::size_t owner_handoff_count_{};
+  bool idle_park_{};
   std::atomic<bool> stop_requested_{false};
   std::atomic<bool> drain_requested_{false};
   std::atomic<int> cleanup_error_{0};
