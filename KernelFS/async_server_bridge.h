@@ -16,6 +16,18 @@ void *orchfs_async_runtime_handle(void);
 size_t orchfs_async_runtime_worker_count(void);
 size_t orchfs_async_current_worker(void);
 int orchfs_async_runtime_stop(void);
+/* Read cache capacity actually reserved, which can be below the configured
+ * budget. Zero when no cache is configured. */
+size_t orchfs_async_read_cache_bytes(void);
+/* Register the read cache arena with the device for DMA. The Runtime and its
+ * filesystem exist before the device seam opens, so the KFS must call this
+ * once device_init() has completed. Reports 0 when no cache is configured and
+ * ENOTSUP when the arena or the build exposes no usable registration seam, in
+ * which case fills stage through the device's bounce buffers. */
+int orchfs_async_read_cache_attach_device(void);
+/* Drop the DMA registration. The KFS must call this before device_close(),
+ * because the registration outlives the filesystem object otherwise. */
+int orchfs_async_read_cache_detach_device(void);
 int orchfs_async_server_start(void);
 void orchfs_async_server_request_stop(void);
 int orchfs_async_server_stop(void);

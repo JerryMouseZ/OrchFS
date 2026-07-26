@@ -11,6 +11,7 @@
 #include <boost/container/small_vector.hpp>
 
 extern "C" {
+#include "../KernelFS/async_device.h"
 #include "../LibFS/kfs_core_api.h"
 #include "../LibFS/lib_log.h"
 #include "../LibFS/migrate.h"
@@ -19,6 +20,7 @@ extern "C" {
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cerrno>
 #include <cstring>
 #include <fcntl.h>
@@ -30,8 +32,10 @@ extern "C" {
 #include <span>
 #include <string>
 #include <string_view>
+#include <sys/mman.h>
 #include <system_error>
 #include <type_traits>
+#include <unistd.h>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -54,6 +58,22 @@ constexpr std::uint64_t kWholeFile =
 constexpr std::size_t kYieldBytes = 1024U * 1024U;
 constexpr std::size_t kDirectoryWindowEntries = 64;
 constexpr int kSsdBlockExtent = 6;
+// Associativity floor. The set count is rounded down to a power of two so the
+// set index stays a mask; the ways left over by that rounding are handed back
+// as extra associativity, which keeps a non-power-of-two budget from losing
+// close to half of the arena. kReadCacheMaximumWays only bounds the linear
+// scan, because the rounding alone can never exceed twice the floor.
+constexpr std::uint32_t kReadCacheWays = 4;
+constexpr std::uint32_t kReadCacheMaximumWays = 2 * kReadCacheWays;
+constexpr std::uint32_t kNoReadCacheSlot =
+    std::numeric_limits<std::uint32_t>::max();
+// Set-count ceiling for a budget larger than the slot index can address. The
+// index is 32-bit and kNoReadCacheSlot reserves its maximum value, so capping
+// the set count here keeps every index representable and distinct from the
+// sentinel, and keeps the count itself from wrapping to zero.
+constexpr std::uint32_t kReadCacheMaximumSets =
+    std::bit_floor(kNoReadCacheSlot / kReadCacheMaximumWays);
+constexpr std::size_t kHugePageSize = 2U * 1024U * 1024U;
 
 static_assert(ORCHFS_CORE_PAGE_COUNT == kBlockSize / kPageSize);
 static_assert(sizeof(orchfs_core_dirent) == ORCHFS_CORE_DIRENT_SIZE);
@@ -106,12 +126,17 @@ std::uint64_t range_length(std::uint64_t offset, std::size_t length) noexcept {
 }
 
 struct ReadScratch {
+  // Populated only when the block lands in a private buffer; a cache-backed
+  // fill leaves it empty and points buffer at the reserved slot instead.
   std::vector<std::byte> block;
+  std::byte* buffer{};
   std::byte* destination{};
   std::size_t block_offset{};
   std::size_t length{};
   orchfs_core_block mapping{};
   bool strata{};
+  std::uint32_t cache_slot{kNoReadCacheSlot};
+  std::uint64_t cache_token{};
 };
 
 struct PmemWrite {
@@ -148,6 +173,10 @@ struct ExtentCacheEntry {
   std::atomic<InodeNumber> inode{-1};
   std::atomic<std::uint64_t> next_generation{1};
   std::atomic<std::shared_ptr<const ExtentSnapshot>> snapshot{};
+  // Retirement counter for this inode's cached data blocks. The slot for an
+  // inode is never reused, so a worker that cached a block under one value can
+  // recognize a bump published by any other worker.
+  std::atomic<std::uint64_t> data_epoch{};
 };
 
 bool mergeable_ssd_extent(const CachedExtent& previous,
@@ -269,6 +298,353 @@ int overlay_page(
   }
   return 0;
 }
+
+// DRAM backing for the read cache. The device layer only accepts a DMA
+// registration for pinned huge pages: a transparent hugepage is neither pinned
+// nor guaranteed to materialize, and its physical backing can move under
+// compaction or migration while the controller still holds the translation.
+// The arena therefore takes explicit hugetlb pages when the pool has room and
+// registers only then; otherwise it falls back to an ordinary mapping that is
+// never registered, and fills stage through the device layer's bounce buffers.
+class ReadCacheArena final {
+ public:
+  ReadCacheArena() = default;
+  ReadCacheArena(const ReadCacheArena&) = delete;
+  ReadCacheArena& operator=(const ReadCacheArena&) = delete;
+  ~ReadCacheArena() { release(); }
+
+  [[nodiscard]] bool reserve(std::size_t bytes) noexcept {
+    release();
+    if (bytes == 0 || bytes > std::numeric_limits<std::size_t>::max() -
+                                  (kHugePageSize - 1)) {
+      return false;
+    }
+    const std::size_t rounded =
+        (bytes + kHugePageSize - 1) & ~(kHugePageSize - 1);
+    void* mapping = MAP_FAILED;
+#ifdef MAP_HUGETLB
+    mapping = ::mmap(nullptr, rounded, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB, -1, 0);
+#endif
+    hugepage_backed_ = mapping != MAP_FAILED;
+    if (!hugepage_backed_) {
+      mapping = ::mmap(nullptr, rounded, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+      if (mapping == MAP_FAILED) {
+        return false;
+      }
+    }
+    address_ = static_cast<std::byte*>(mapping);
+    size_ = rounded;
+#ifdef MADV_HUGEPAGE
+    if (!hugepage_backed_) {
+      (void)::madvise(address_, size_, MADV_HUGEPAGE);
+    }
+#endif
+    // Fault the whole arena in before the first fill so a device read never
+    // resolves an address that has no page behind it yet.
+    std::memset(address_, 0, size_);
+    (void)attach();
+    return true;
+  }
+
+  [[nodiscard]] int attach() noexcept {
+    if (address_ == nullptr) {
+      return 0;
+    }
+    if (!hugepage_backed_) {
+      return ENOTSUP;
+    }
+    if (registered_) {
+      return 0;
+    }
+    const int error = orchfs_device_register_dma_region(address_, size_);
+    registered_ = error == 0;
+    return error;
+  }
+
+  [[nodiscard]] int detach() noexcept {
+    if (!registered_) {
+      return 0;
+    }
+    registered_ = false;
+    return orchfs_device_unregister_dma_region(address_, size_);
+  }
+
+  void release() noexcept {
+    if (address_ == nullptr) {
+      return;
+    }
+    // Reached from the destructor, which has no way to report; the device seam
+    // is torn down through detach() so a failure there stays visible.
+    (void)detach();
+    (void)::munmap(address_, size_);
+    address_ = nullptr;
+    size_ = 0;
+    hugepage_backed_ = false;
+  }
+
+  [[nodiscard]] std::byte* data() const noexcept { return address_; }
+
+ private:
+  std::byte* address_{};
+  std::size_t size_{};
+  bool hugepage_backed_{};
+  bool registered_{};
+};
+
+// filling marks a slot whose device read is still outstanding. Such a slot can
+// neither serve a hit nor be evicted, because concurrent reads of different
+// blocks compete for the same ways while their fills are in flight. token
+// removes the shard's dependence on the range arbiter granularity: an
+// invalidation that lands during a fill bumps it so the reader drops a result
+// the mutation already superseded instead of publishing it.
+enum class ReadCacheState : std::uint8_t { free, valid, filling };
+
+struct ReadCacheSlot {
+  InodeNumber inode{-1};
+  std::uint64_t block_index{};
+  std::uint64_t epoch{};
+  std::uint64_t token{};
+  std::uint64_t last_use{};
+  ReadCacheState state{ReadCacheState::free};
+};
+
+// Worker-local cache of device-backed blocks for one inode-owner lane. Every
+// entry belongs to an inode this worker owns, so no slot is reachable from
+// another worker and the shard needs no synchronization of its own.
+class alignas(64) ReadCacheShard final {
+ public:
+  void configure(std::byte* storage, std::uint32_t sets,
+                 std::uint32_t ways) {
+    storage_ = storage;
+    sets_ = sets;
+    ways_ = ways;
+    slots_.assign(static_cast<std::size_t>(sets) * ways, ReadCacheSlot{});
+  }
+
+  [[nodiscard]] bool active() const noexcept { return !slots_.empty(); }
+
+  [[nodiscard]] std::byte* block(std::uint32_t slot) noexcept {
+    return storage_ + static_cast<std::size_t>(slot) * kBlockSize;
+  }
+
+  [[nodiscard]] std::byte* find(InodeNumber inode, std::uint64_t block_index,
+                                std::uint64_t epoch) noexcept {
+    const std::uint32_t set = set_index(inode, block_index);
+    for (std::uint32_t way = 0; way < ways_; ++way) {
+      const std::uint32_t index = slot_index(set, way);
+      auto& slot = slots_[index];
+      if (slot.state != ReadCacheState::valid || slot.inode != inode ||
+          slot.block_index != block_index) {
+        continue;
+      }
+      if (slot.epoch != epoch) {
+        slot = ReadCacheSlot{};
+        continue;
+      }
+      slot.last_use = ++clock_;
+      return block(index);
+    }
+    return nullptr;
+  }
+
+  [[nodiscard]] bool reserve(InodeNumber inode, std::uint64_t block_index,
+                             std::uint64_t epoch, std::uint32_t& reserved,
+                             std::uint64_t& token) noexcept {
+    const std::uint32_t set = set_index(inode, block_index);
+    std::uint32_t victim = kNoReadCacheSlot;
+    std::uint64_t oldest = std::numeric_limits<std::uint64_t>::max();
+    for (std::uint32_t way = 0; way < ways_; ++way) {
+      const std::uint32_t index = slot_index(set, way);
+      const auto& slot = slots_[index];
+      if (slot.state == ReadCacheState::filling) {
+        continue;
+      }
+      if (slot.state == ReadCacheState::free) {
+        victim = index;
+        break;
+      }
+      if (slot.last_use < oldest) {
+        oldest = slot.last_use;
+        victim = index;
+      }
+    }
+    if (victim == kNoReadCacheSlot) {
+      return false;
+    }
+    auto& slot = slots_[victim];
+    slot.inode = inode;
+    slot.block_index = block_index;
+    slot.epoch = epoch;
+    slot.token = ++next_token_;
+    slot.last_use = ++clock_;
+    slot.state = ReadCacheState::filling;
+    reserved = victim;
+    token = slot.token;
+    return true;
+  }
+
+  void publish(std::uint32_t reserved, std::uint64_t token) noexcept {
+    auto& slot = slots_[reserved];
+    if (slot.state != ReadCacheState::filling) {
+      return;
+    }
+    if (slot.token != token) {
+      slot = ReadCacheSlot{};
+      return;
+    }
+    slot.state = ReadCacheState::valid;
+    slot.last_use = ++clock_;
+  }
+
+  void discard(std::uint32_t reserved) noexcept {
+    auto& slot = slots_[reserved];
+    if (slot.state == ReadCacheState::filling) {
+      slot = ReadCacheSlot{};
+    }
+  }
+
+  void invalidate(InodeNumber inode, std::uint64_t block_index) noexcept {
+    const std::uint32_t set = set_index(inode, block_index);
+    for (std::uint32_t way = 0; way < ways_; ++way) {
+      auto& slot = slots_[slot_index(set, way)];
+      if (slot.inode != inode || slot.block_index != block_index) {
+        continue;
+      }
+      if (slot.state == ReadCacheState::filling) {
+        slot.token = ++next_token_;
+        continue;
+      }
+      slot = ReadCacheSlot{};
+    }
+  }
+
+  // Refresh an already cached block with the bytes a full-block overwrite just
+  // placed on the device. Any other copy of the key is retired, so the shard
+  // cannot keep a version the overwrite did not produce.
+  void store(InodeNumber inode, std::uint64_t block_index,
+             std::uint64_t epoch,
+             std::span<const std::byte> content) noexcept {
+    const std::uint32_t set = set_index(inode, block_index);
+    std::uint32_t target = kNoReadCacheSlot;
+    for (std::uint32_t way = 0; way < ways_; ++way) {
+      const std::uint32_t index = slot_index(set, way);
+      auto& slot = slots_[index];
+      if (slot.inode != inode || slot.block_index != block_index) {
+        continue;
+      }
+      if (slot.state == ReadCacheState::filling) {
+        slot.token = ++next_token_;
+        continue;
+      }
+      if (target == kNoReadCacheSlot && slot.epoch == epoch &&
+          content.size() == kBlockSize) {
+        target = index;
+        continue;
+      }
+      slot = ReadCacheSlot{};
+    }
+    if (target == kNoReadCacheSlot) {
+      return;
+    }
+    std::memcpy(block(target), content.data(), content.size());
+    slots_[target].last_use = ++clock_;
+  }
+
+ private:
+  [[nodiscard]] std::uint32_t set_index(
+      InodeNumber inode, std::uint64_t block_index) const noexcept {
+    const std::uint64_t key =
+        detail::fmix64<false>(static_cast<std::uint64_t>(inode)) + block_index;
+    return static_cast<std::uint32_t>(key & (sets_ - 1U));
+  }
+
+  // Way-major placement keeps consecutive logical blocks of one inode in
+  // consecutive slot addresses while a way stays free, which is what lets the
+  // device layer merge the requests of a sequential cold read.
+  [[nodiscard]] std::uint32_t slot_index(std::uint32_t set,
+                                         std::uint32_t way) const noexcept {
+    return way * sets_ + set;
+  }
+
+  std::vector<ReadCacheSlot> slots_;
+  std::byte* storage_{};
+  std::uint32_t sets_{1};
+  std::uint32_t ways_{};
+  std::uint64_t clock_{};
+  std::uint64_t next_token_{};
+};
+
+[[nodiscard]] std::size_t physical_memory_bytes() noexcept {
+  const long pages = ::sysconf(_SC_PHYS_PAGES);
+  const long page_size = ::sysconf(_SC_PAGESIZE);
+  if (pages <= 0 || page_size <= 0) {
+    return 0;
+  }
+  return static_cast<std::size_t>(pages) * static_cast<std::size_t>(page_size);
+}
+
+class ReadCache final {
+ public:
+  [[nodiscard]] bool configure(std::size_t bytes, std::size_t worker_count) {
+    // A budget the machine cannot hold is a mistyped configuration rather than
+    // a request to pre-fault an arena larger than RAM, so it is rejected here
+    // instead of at the first touch of the mapping.
+    const std::size_t physical = physical_memory_bytes();
+    if (physical != 0 && bytes > physical) {
+      return false;
+    }
+    const std::size_t per_worker = worker_count == 0
+        ? 0
+        : bytes / kBlockSize / worker_count;
+    if (per_worker == 0) {
+      return false;
+    }
+    const auto sets = static_cast<std::uint32_t>(
+        std::bit_floor(std::min<std::size_t>(
+            std::max<std::size_t>(per_worker / kReadCacheWays, 1),
+            kReadCacheMaximumSets)));
+    const auto ways = static_cast<std::uint32_t>(std::min<std::size_t>(
+        per_worker / sets, kReadCacheMaximumWays));
+    const std::size_t slots = static_cast<std::size_t>(sets) * ways;
+    if (!arena_.reserve(slots * worker_count * kBlockSize)) {
+      return false;
+    }
+    shards_.resize(worker_count);
+    for (std::size_t worker = 0; worker < worker_count; ++worker) {
+      shards_[worker].configure(
+          arena_.data() + worker * slots * kBlockSize, sets, ways);
+    }
+    bytes_ = slots * worker_count * kBlockSize;
+    enabled_ = true;
+    return true;
+  }
+
+  [[nodiscard]] bool enabled() const noexcept { return enabled_; }
+
+  // Capacity actually reserved, which the power-of-two set count can round
+  // below the requested budget. Reported so an operator sees what they got.
+  [[nodiscard]] std::size_t bytes() const noexcept { return bytes_; }
+
+  [[nodiscard]] int attach_device() noexcept {
+    return enabled_ ? arena_.attach() : 0;
+  }
+
+  [[nodiscard]] int detach_device() noexcept {
+    return enabled_ ? arena_.detach() : 0;
+  }
+
+  [[nodiscard]] ReadCacheShard& shard(std::size_t worker) noexcept {
+    return shards_[worker];
+  }
+
+ private:
+  ReadCacheArena arena_;
+  std::vector<ReadCacheShard> shards_;
+  std::size_t bytes_{};
+  bool enabled_{};
+};
 
 class LogTransaction final {
  public:
@@ -571,10 +947,18 @@ class KfsCoroutineCore::Impl {
   };
 
  public:
-  explicit Impl(Runtime& runtime, DurabilityMode durability)
+  Impl(Runtime& runtime, DurabilityMode durability,
+       std::size_t read_cache_bytes)
       : runtime_(&runtime), device_(runtime), journal_(runtime),
         namespace_(runtime), directory_cache_(runtime.worker_count()),
-        durability_(durability) {}
+        durability_(durability) {
+    if (read_cache_bytes != 0 &&
+        !read_cache_.configure(read_cache_bytes, runtime.worker_count())) {
+      // A requested cache that cannot be mapped is a configuration failure,
+      // not a reason to run with a silently different data path.
+      throw std::bad_alloc();
+    }
+  }
 
   [[nodiscard]] bool strict_durability() const noexcept {
     return durability_ == DurabilityMode::strict;
@@ -875,9 +1259,59 @@ class KfsCoroutineCore::Impl {
   }
 
   void erase_extents(InodeNumber inode) noexcept {
-    if (auto* entry = find_extent_entry(inode, false); entry != nullptr) {
-      entry->snapshot.store({}, std::memory_order_release);
+    auto* entry = find_extent_entry(inode, false);
+    if (entry == nullptr) {
+      return;
     }
+    entry->snapshot.store({}, std::memory_order_release);
+    // The same uncertainty that drops the mapping snapshot also invalidates
+    // every cached copy of this inode's data, including copies held by other
+    // workers when the caller does not run on the inode owner.
+    retire_cached_blocks(entry);
+  }
+
+  // Retire every cached block of one inode from every shard. Callers on any
+  // worker may use it; a shard observes the retirement on its next lookup.
+  void retire_cached_blocks(ExtentCacheEntry* entry) noexcept {
+    if (read_cache_.enabled() && entry != nullptr) {
+      entry->data_epoch.fetch_add(1, std::memory_order_acq_rel);
+    }
+  }
+
+  void invalidate_read_cache(InodeNumber inode) noexcept {
+    if (read_cache_.enabled()) {
+      retire_cached_blocks(find_extent_entry(inode, false));
+    }
+  }
+
+  [[nodiscard]] Result<void> attach_device_memory() noexcept {
+    const int error = read_cache_.attach_device();
+    return error == 0 ? Result<void>::success() : errno_failure<void>(error);
+  }
+
+  [[nodiscard]] Result<void> detach_device_memory() noexcept {
+    const int error = read_cache_.detach_device();
+    return error == 0 ? Result<void>::success() : errno_failure<void>(error);
+  }
+
+  [[nodiscard]] std::size_t read_cache_bytes() const noexcept {
+    return read_cache_.bytes();
+  }
+
+  // The shard that may hold this inode's blocks, or nullptr when the caller is
+  // not the inode owner. Cached inodes are pinned to one owner lane, so a
+  // frame running elsewhere must neither read nor mutate their entries.
+  [[nodiscard]] ReadCacheShard* read_cache_shard(InodeNumber inode) noexcept {
+    if (inode < 0) {
+      return nullptr;
+    }
+    const std::size_t worker = Runtime::current_worker();
+    if (worker >= runtime_->worker_count() ||
+        worker != runtime_->owner_for(static_cast<std::uint64_t>(inode))) {
+      return nullptr;
+    }
+    auto& shard = read_cache_.shard(worker);
+    return shard.active() ? &shard : nullptr;
   }
 
   Task<Result<void>> release(OpenedNode node) {
@@ -1401,6 +1835,11 @@ class KfsCoroutineCore::Impl {
       Result<void> committed = error == 0
           ? co_await journal_.commit(transaction->release())
           : errno_failure<void>(error);
+      // O_TRUNC runs under the parent's locks, so it may execute on a worker
+      // that owns neither the file nor the shard holding its blocks. Retire
+      // before the permit so no reader can observe the new size against the
+      // pre-truncate blocks.
+      invalidate_read_cache(located.inode.inode);
       auto released = co_await range_permit.release();
       if (error != 0) {
         co_return errno_failure<OpenedNode>(error);
@@ -2173,6 +2612,22 @@ class KfsCoroutineCore::Impl {
       extent_snapshot = std::move(cached_extents);
     }
 
+    // Directories keep their own snapshot cache and PMEM pages are read in
+    // place, so only device-backed blocks of regular files are cached here.
+    ReadCacheShard* cache = nullptr;
+    std::uint64_t cache_epoch = 0;
+    if (read_cache_.enabled() && snapshot.type == ORCHFS_CORE_REGULAR) {
+      cache = read_cache_shard(inode);
+      if (cache != nullptr) {
+        auto* entry = find_extent_entry(inode, true);
+        if (entry == nullptr) {
+          cache = nullptr;
+        } else {
+          cache_epoch = entry->data_epoch.load(std::memory_order_acquire);
+        }
+      }
+    }
+
     const std::uint64_t first_block = offset / kBlockSize;
     const std::uint64_t last_block = (offset + length - 1) / kBlockSize;
     boost::container::small_vector<ReadScratch, 2> scratch;
@@ -2183,6 +2638,28 @@ class KfsCoroutineCore::Impl {
     } catch (const std::bad_alloc&) {
       co_return errno_failure<std::size_t>(ENOMEM);
     }
+
+    // Reserved slots are unreachable for eviction until they publish, so every
+    // exit path has to return the ones this read did not fill.
+    struct FillGuard {
+      ReadCacheShard* cache;
+      boost::container::small_vector<ReadScratch, 2>* items;
+      std::size_t worker;
+
+      ~FillGuard() {
+        if (cache == nullptr || Runtime::current_worker() != worker) {
+          return;
+        }
+        for (auto& item : *items) {
+          if (item.cache_slot != kNoReadCacheSlot) {
+            cache->discard(item.cache_slot);
+            item.cache_slot = kNoReadCacheSlot;
+          }
+        }
+      }
+    } fill_guard{cache, &scratch,
+                 cache != nullptr ? Runtime::current_worker()
+                                  : detail::no_worker};
 
     std::size_t consumed = 0;
     std::size_t copied_since_yield = 0;
@@ -2206,6 +2683,11 @@ class KfsCoroutineCore::Impl {
       const std::size_t chunk = static_cast<std::size_t>(std::min<std::uint64_t>(
           kBlockSize - inside, length - consumed));
       std::byte* output = destination.data() + consumed;
+      std::byte* cached = cache != nullptr &&
+                          (block.type == ORCHFS_CORE_SSD_BLOCK ||
+                           block.type == ORCHFS_CORE_STRATA_BLOCK)
+          ? cache->find(inode, block_index, cache_epoch)
+          : nullptr;
 
       if (block.type == ORCHFS_CORE_VIRTUAL_BLOCK) {
         std::size_t page_consumed = 0;
@@ -2232,34 +2714,56 @@ class KfsCoroutineCore::Impl {
             copied_since_yield = 0;
           }
         }
-      } else if (block.type == ORCHFS_CORE_SSD_BLOCK && inside == 0 &&
-                 chunk == kBlockSize) {
-        requests.push_back(BlockRead{
-            .offset = static_cast<std::uint64_t>(block.ssd_device_offset),
-            .destination = std::span<std::byte>(output, chunk),
-        });
+      } else if (cached != nullptr) {
+        std::memcpy(output, cached + inside, chunk);
+        copied_since_yield += chunk;
+        if (copied_since_yield >= kYieldBytes) {
+          ORCHFS_TRYV(co_await Runtime::yield());
+          copied_since_yield = 0;
+        }
       } else if (block.type == ORCHFS_CORE_SSD_BLOCK ||
                  block.type == ORCHFS_CORE_STRATA_BLOCK) {
-        try {
-          scratch.push_back(ReadScratch{
-              .block = std::vector<std::byte>(kBlockSize),
-              .destination = output,
-              .block_offset = inside,
-              .length = chunk,
-              .mapping = block,
-              .strata = block.type == ORCHFS_CORE_STRATA_BLOCK,
+        std::uint32_t reserved = kNoReadCacheSlot;
+        std::uint64_t token = 0;
+        const bool cache_backed = cache != nullptr &&
+            block.ssd_device_offset >= 0 &&
+            cache->reserve(inode, block_index, cache_epoch, reserved, token);
+        if (!cache_backed && block.type == ORCHFS_CORE_SSD_BLOCK &&
+            inside == 0 && chunk == kBlockSize) {
+          requests.push_back(BlockRead{
+              .offset = static_cast<std::uint64_t>(block.ssd_device_offset),
+              .destination = std::span<std::byte>(output, chunk),
           });
-        } catch (const std::bad_alloc&) {
-          co_return errno_failure<std::size_t>(ENOMEM);
+        } else {
+          if (block.ssd_device_offset < 0) {
+            co_return errno_failure<std::size_t>(EIO);
+          }
+          try {
+            scratch.push_back(ReadScratch{
+                .block = cache_backed ? std::vector<std::byte>()
+                                      : std::vector<std::byte>(kBlockSize),
+                .destination = output,
+                .block_offset = inside,
+                .length = chunk,
+                .mapping = block,
+                .strata = block.type == ORCHFS_CORE_STRATA_BLOCK,
+                .cache_slot = cache_backed ? reserved : kNoReadCacheSlot,
+                .cache_token = token,
+            });
+          } catch (const std::bad_alloc&) {
+            if (cache_backed) {
+              cache->discard(reserved);
+            }
+            co_return errno_failure<std::size_t>(ENOMEM);
+          }
+          auto& item = scratch.back();
+          item.buffer = cache_backed ? cache->block(reserved)
+                                     : item.block.data();
+          requests.push_back(BlockRead{
+              .offset = static_cast<std::uint64_t>(block.ssd_device_offset),
+              .destination = std::span<std::byte>(item.buffer, kBlockSize),
+          });
         }
-        auto& item = scratch.back();
-        if (block.ssd_device_offset < 0) {
-          co_return errno_failure<std::size_t>(EIO);
-        }
-        requests.push_back(BlockRead{
-            .offset = static_cast<std::uint64_t>(block.ssd_device_offset),
-            .destination = item.block,
-        });
       } else {
         co_return errno_failure<std::size_t>(EIO);
       }
@@ -2291,16 +2795,20 @@ class KfsCoroutineCore::Impl {
             co_return errno_failure<std::size_t>(error);
           }
           error = overlay_page(
-              std::span<std::byte>(item.block).subspan(page * kPageSize,
-                                                        kPageSize),
+              std::span<std::byte>(item.buffer, kBlockSize)
+                  .subspan(page * kPageSize, kPageSize),
               item.mapping.nvm_page_offset[page], metadata);
           if (error != 0) {
             co_return errno_failure<std::size_t>(error);
           }
         }
       }
-      std::memcpy(item.destination, item.block.data() + item.block_offset,
+      std::memcpy(item.destination, item.buffer + item.block_offset,
                   item.length);
+      if (item.cache_slot != kNoReadCacheSlot) {
+        cache->publish(item.cache_slot, item.cache_token);
+        item.cache_slot = kNoReadCacheSlot;
+      }
       copied_since_yield += item.length;
       if (copied_since_yield >= kYieldBytes) {
         ORCHFS_TRYV(co_await Runtime::yield());
@@ -2359,6 +2867,34 @@ class KfsCoroutineCore::Impl {
     } catch (const std::bad_alloc&) {
       co_return errno_failure<WriteResult>(ENOMEM);
     }
+
+    // Directory payloads are never cached, and a caller-owned transaction has
+    // not committed yet when this frame returns, so neither maintains blocks.
+    ExtentCacheEntry* cache_entry = nullptr;
+    ReadCacheShard* cache = nullptr;
+    std::size_t cache_worker = detail::no_worker;
+    if (read_cache_.enabled() && external_transaction == nullptr &&
+        !allow_directory && snapshot.type == ORCHFS_CORE_REGULAR) {
+      cache_entry = find_extent_entry(inode, true);
+      cache = cache_entry != nullptr ? read_cache_shard(inode) : nullptr;
+      if (cache != nullptr) {
+        cache_worker = Runtime::current_worker();
+      }
+    }
+    // Any exit other than the fully published success path may have left the
+    // device or PMEM holding content the cache still mirrors, so it retires
+    // every cached block of this inode rather than guessing which survived.
+    struct MutationGuard {
+      Impl* impl;
+      ExtentCacheEntry* entry;
+      bool armed;
+
+      ~MutationGuard() {
+        if (armed) {
+          impl->retire_cached_blocks(entry);
+        }
+      }
+    } mutation_guard{this, cache_entry, cache_entry != nullptr};
 
     std::unique_ptr<LogTransaction> owned_transaction;
     LogTransaction* transaction = external_transaction;
@@ -2736,6 +3272,36 @@ class KfsCoroutineCore::Impl {
         erase_extents(inode);
       }
     }
+    // A frame that no longer runs on the owner lane may not touch the shard,
+    // so the mutation guard is left armed and the blocks are retired instead.
+    if (cache != nullptr && Runtime::current_worker() == cache_worker) {
+      // The epoch is read here because an uncertain mapping above may already
+      // have retired this inode; a block stored under the newer value then
+      // replaces nothing the retirement was meant to remove.
+      const std::uint64_t epoch =
+          cache_entry->data_epoch.load(std::memory_order_acquire);
+      std::size_t position = 0;
+      for (std::size_t index = 0; index < blocks.size(); ++index) {
+        const std::uint64_t block_index = first_block + index;
+        const std::uint64_t logical_start = block_index * kBlockSize;
+        const std::size_t inside = static_cast<std::size_t>(
+            std::max(offset, logical_start) - logical_start);
+        const std::size_t chunk = std::min<std::size_t>(
+            source.size() - position, kBlockSize - inside);
+        // Only a plain SSD block carries exactly the bytes this write issued.
+        // A STRATA block keeps its content split across PMEM overlay pages, so
+        // its cached copy is dropped instead of reconstructed here.
+        if (blocks[index].type == ORCHFS_CORE_SSD_BLOCK && inside == 0 &&
+            chunk == kBlockSize) {
+          cache->store(inode, block_index, epoch,
+                       source.subspan(position, chunk));
+        } else {
+          cache->invalidate(inode, block_index);
+        }
+        position += chunk;
+      }
+      mutation_guard.armed = false;
+    }
     co_return Result<WriteResult>::success(
         WriteResult{.bytes = source.size(), .offset = offset});
   }
@@ -2746,6 +3312,7 @@ class KfsCoroutineCore::Impl {
   detail::NamespaceCoordinator namespace_;
   std::vector<WorkerDirectoryCache> directory_cache_;
   std::array<ExtentCacheEntry, kExtentCacheEntries> extent_cache_{};
+  ReadCache read_cache_;
   DurabilityMode durability_;
 };
 
@@ -2755,10 +3322,12 @@ KfsCoroutineCore::KfsCoroutineCore(std::unique_ptr<Impl> impl) noexcept
 KfsCoroutineCore::~KfsCoroutineCore() = default;
 
 Result<std::shared_ptr<KfsCoroutineCore>> KfsCoroutineCore::create(
-    Runtime& runtime, DurabilityMode durability) {
+    Runtime& runtime, DurabilityMode durability,
+    std::size_t read_cache_bytes) {
   try {
     auto core = std::shared_ptr<KfsCoroutineCore>(
-        new KfsCoroutineCore(std::make_unique<Impl>(runtime, durability)));
+        new KfsCoroutineCore(std::make_unique<Impl>(runtime, durability,
+                                                     read_cache_bytes)));
     return Result<std::shared_ptr<KfsCoroutineCore>>::success(std::move(core));
   } catch (const std::bad_alloc&) {
     return Result<std::shared_ptr<KfsCoroutineCore>>::failure(
@@ -2823,6 +3392,18 @@ Task<Result<WriteResult>> KfsCoroutineCore::write(
 
 bool KfsCoroutineCore::write_is_durable_on_completion() const noexcept {
   return impl_->write_durable_on_completion();
+}
+
+Result<void> KfsCoroutineCore::attach_device_memory() noexcept {
+  return impl_->attach_device_memory();
+}
+
+Result<void> KfsCoroutineCore::detach_device_memory() noexcept {
+  return impl_->detach_device_memory();
+}
+
+std::size_t KfsCoroutineCore::read_cache_bytes() const noexcept {
+  return impl_->read_cache_bytes();
 }
 
 Task<Result<FileStat>> KfsCoroutineCore::stat(std::string path) {
@@ -2989,6 +3570,9 @@ Task<Result<void>> KfsCoroutineCore::truncate(InodeNumber inode,
       }
     }
   }
+  // Both directions may free, reallocate, or zero blocks the cache mirrors,
+  // and a failed grow can stop after part of its zero fill reached the device.
+  impl_->invalidate_read_cache(inode);
   auto released = co_await permit.release();
   if (!released && result) {
     co_return Result<void>::failure(released.error());
@@ -3265,6 +3849,9 @@ Task<Result<bool>> KfsCoroutineCore::migrate(std::size_t max_operations) {
     if (error == 0) {
       impl_->refresh_extent_range(inode, migration_file_offset,
                                   migration_length);
+      // The migrated range now resolves to a different device block, so any
+      // cached copy of it describes the pre-migration mapping.
+      impl_->invalidate_read_cache(inode);
     }
 
     auto range_released = co_await range_permit.release();

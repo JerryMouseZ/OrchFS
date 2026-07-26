@@ -36,6 +36,7 @@ namespace {
 constexpr std::size_t kDefaultWorkerCount = 4;
 constexpr std::size_t kDefaultRingCapacity = 64;
 constexpr std::size_t kDefaultDataSlotSize = 1024U * 1024U;
+constexpr std::size_t kMaximumReadCacheMegabytes = 1024U * 1024U;
 constexpr std::string_view kDefaultEndpoint{"/tmp/orchfs-kfs.sock"};
 constexpr std::size_t kMigrationPageCount =
     std::size_t{1} << (ORCH_BLOCK_BW - ORCH_PAGE_BW);
@@ -279,6 +280,12 @@ int orchfs_async_runtime_start(void) {
             }
             durability = std::move(parsed).value();
         }
+        std::size_t read_cache_megabytes = 0;
+        if ((error = parse_integer("ORCHFS_KFS_READ_CACHE_MB", std::size_t{0},
+                                   kMaximumReadCacheMegabytes,
+                                   read_cache_megabytes)) != 0) {
+            return error;
+        }
         auto runtime_result =
             orchfs::async::Runtime::create(std::move(runtime_options));
         if (!runtime_result) {
@@ -286,8 +293,9 @@ int orchfs_async_runtime_start(void) {
         }
         state.runtime = std::move(runtime_result).value();
         auto filesystem =
-            orchfs::async::KfsCoroutineCore::create(*state.runtime,
-                                                    durability);
+            orchfs::async::KfsCoroutineCore::create(
+                *state.runtime, durability,
+                read_cache_megabytes * 1024U * 1024U);
         if (!filesystem) {
             state.runtime->request_stop();
             (void)state.runtime->join();
@@ -318,6 +326,29 @@ size_t orchfs_async_runtime_worker_count(void) {
 size_t orchfs_async_current_worker(void) {
     const auto worker = orchfs::async::Runtime::current_worker();
     return worker == orchfs::async::detail::no_worker ? 0 : worker;
+}
+
+size_t orchfs_async_read_cache_bytes(void) {
+    StateGuard guard;
+    return state.filesystem ? state.filesystem->read_cache_bytes() : 0;
+}
+
+int orchfs_async_read_cache_attach_device(void) {
+    StateGuard guard;
+    if (!state.filesystem) {
+        return ENODEV;
+    }
+    auto attached = state.filesystem->attach_device_memory();
+    return attached ? 0 : to_errno(attached.error());
+}
+
+int orchfs_async_read_cache_detach_device(void) {
+    StateGuard guard;
+    if (!state.filesystem) {
+        return 0;
+    }
+    auto detached = state.filesystem->detach_device_memory();
+    return detached ? 0 : to_errno(detached.error());
 }
 
 int orchfs_async_server_start(void) {

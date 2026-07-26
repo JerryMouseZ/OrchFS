@@ -13,6 +13,16 @@
 extern "C"{
 #endif
 
+/* The DMA registration names a device translation, so it has to be dropped
+ * while the device seam is still open. */
+static void detach_read_cache_dma(void)
+{
+	int detach_error = orchfs_async_read_cache_detach_device();
+	if(detach_error != 0)
+		fprintf(stderr, "KFS read cache DMA unregister error: %s (%d)\n",
+				strerror(detach_error), detach_error);
+}
+
 static void init_kernelFS_impl(int start_server)
 {
 	int runtime_error = orchfs_async_runtime_start();
@@ -24,6 +34,19 @@ static void init_kernelFS_impl(int start_server)
 	}
 	device_set_async_runtime(orchfs_async_runtime_handle());
 	device_init();
+	size_t read_cache_bytes = orchfs_async_read_cache_bytes();
+	if(read_cache_bytes != 0)
+	{
+		int dma_error = orchfs_async_read_cache_attach_device();
+		if(dma_error == 0)
+			fprintf(stderr, "KFS read cache: %zu MiB, DMA registered\n",
+					read_cache_bytes / (1024 * 1024));
+		else
+			fprintf(stderr, "KFS read cache: %zu MiB, not DMA registered: "
+					"%s (%d); fills use device bounce buffers\n",
+					read_cache_bytes / (1024 * 1024), strerror(dma_error),
+					dma_error);
+	}
 	// printf("dev init!\n");
 	// fflush(stdout);
 	int format_error = orchfs_core_validate_format();
@@ -33,6 +56,7 @@ static void init_kernelFS_impl(int start_server)
 				"run mkfs to create format v%" PRIu64 "\n",
 				strerror(format_error), format_error,
 				(uint64_t)ORCHFS_DISK_FORMAT_VERSION);
+		detach_read_cache_dma();
 		device_close();
 		device_set_async_runtime(NULL);
 		(void)orchfs_async_runtime_stop();
@@ -53,6 +77,7 @@ static void init_kernelFS_impl(int start_server)
 				strerror(recovery_error), recovery_error);
 		close_kernel_log();
 		delete_mem_bmp();
+		detach_read_cache_dma();
 		device_close();
 		device_set_async_runtime(NULL);
 		(void)orchfs_async_runtime_stop();
@@ -114,6 +139,7 @@ void close_kernelFS()
 	delete_mem_bmp();
 	fprintf(stderr,"bmp close!\n");
 
+	detach_read_cache_dma();
 	device_close();
 	fprintf(stderr,"dev close!\n");
 	device_set_async_runtime(NULL);

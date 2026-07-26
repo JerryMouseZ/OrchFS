@@ -39,6 +39,22 @@ export ORCHFS_KFS_WATCHDOG_ABORT_ON_SHUTDOWN="0"
 # submission wakes it through the per-lane doorbell. 0 restores constant lane
 # polling.
 export ORCHFS_KFS_IDLE_PARK="1"
+# DRAM read cache for device-backed blocks, in MiB across all KFS workers.
+# 0 (default) keeps the read and write paths free of any cache lookup. The
+# budget is split evenly between inode-owner workers, so each worker caches
+# ORCHFS_KFS_READ_CACHE_MB / ORCHFS_KFS_WORKERS MiB of the inodes it owns; a
+# value below one 32 KiB block per worker is rejected, one above the machine's
+# RAM is rejected, and the per-worker set count is rounded down to a power of
+# two. The KFS prints the capacity it actually reserved at startup.
+# NVMe DMA needs pinned huge pages, so the arena is taken from the 2 MiB
+# hugetlb pool and nr_hugepages must cover HUGEMEM (the SPDK/DPDK reservation)
+# plus this budget. The cache takes its arena before SPDK initializes its
+# environment, so a pool sized for only one of them leaves the cache whole and
+# DPDK starved, and that shortage can surface during I/O instead of at startup.
+# A pool that cannot serve the arena at all leaves the cache on ordinary pages,
+# unregistered for DMA and with its fills staged through the device's bounce
+# buffers.
+export ORCHFS_KFS_READ_CACHE_MB="0"
 export ORCHFS_IPC_RING_CAPACITY="64"
 export ORCHFS_IPC_DATA_SLOT_SIZE="1048576"
 

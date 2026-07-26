@@ -28,8 +28,12 @@ enum class DurabilityMode : std::uint8_t {
 // phases; no blocking fd or device wrapper is part of its interface.
 class KfsCoroutineCore final : public AsyncFilesystem {
  public:
+  // read_cache_bytes is the total DRAM budget for device-backed blocks, split
+  // evenly between inode-owner workers. Zero keeps the read and write paths
+  // free of any cache lookup, which is the configured default.
   [[nodiscard]] static Result<std::shared_ptr<KfsCoroutineCore>> create(
-      Runtime& runtime, DurabilityMode durability = DurabilityMode::posix);
+      Runtime& runtime, DurabilityMode durability = DurabilityMode::posix,
+      std::size_t read_cache_bytes = 0);
 
   ~KfsCoroutineCore() override;
 
@@ -50,6 +54,23 @@ class KfsCoroutineCore final : public AsyncFilesystem {
       InodeNumber inode, std::uint64_t offset,
       std::span<const std::byte> source, bool append) override;
   [[nodiscard]] bool write_is_durable_on_completion() const noexcept override;
+
+  // Register the read cache arena with the device for DMA. The device seam
+  // opens after the core is constructed, so the constructor's own attempt only
+  // succeeds when a device is already present. Reports success when no cache
+  // is configured and is a no-op once the arena is registered. Reports ENOTSUP
+  // when the arena is not on hugetlb pages, because the device only accepts
+  // pinned huge pages; fills then stage through its bounce buffers.
+  [[nodiscard]] Result<void> attach_device_memory() noexcept;
+
+  // Drop the DMA registration. Must run before the device seam closes, so the
+  // caller cannot leave it to destruction. Reports success when nothing is
+  // registered.
+  [[nodiscard]] Result<void> detach_device_memory() noexcept;
+
+  // Read cache capacity actually reserved, which the power-of-two set count
+  // can round below the requested budget.
+  [[nodiscard]] std::size_t read_cache_bytes() const noexcept;
 
   [[nodiscard]] Task<Result<FileStat>> stat(std::string path) override;
   [[nodiscard]] Task<Result<FileStat>> stat(InodeNumber inode) override;
