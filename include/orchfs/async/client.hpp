@@ -30,6 +30,11 @@ struct ClientOptions {
   std::size_t lane_count{0};
   std::size_t ring_capacity{64};
   std::size_t data_slot_size{1024U * 1024U};
+  // Caller-side wait strategy for direct blocking calls. The default hands the
+  // wait to the lane-owner poller. Enabling this makes the calling thread hold
+  // the transport lane across the whole round trip and poll the completion
+  // queue itself, which trades lane concurrency for one fewer handoff.
+  bool direct_poll{false};
 };
 
 class Client {

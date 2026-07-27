@@ -15,6 +15,12 @@ export ORCHFS_CLIENT_CPU_LIST=""
 export ORCHFS_CLIENT_BLOCKING_SPINS="1024"
 export ORCHFS_CLIENT_BLOCKING_SPIN_LIMIT="4"
 export ORCHFS_CLIENT_BLOCKING_SPIN_WARMUP="64"
+# Caller-side wait strategy for blocking POSIX calls. 0 (default) hands the
+# wait to the client lane owner, which lets several application threads keep
+# separate lanes busy. 1 makes the calling thread hold its lane for the whole
+# round trip and poll the completion itself, saving one handoff per call at the
+# cost of lane concurrency.
+export ORCHFS_CLIENT_DIRECT_POLL="0"
 export ORCHFS_KFS_WORKERS="16"
 # Keep this list disjoint from every colocated client list. Empty makes KFS
 # use CPUs from the low end of its inherited affinity mask.

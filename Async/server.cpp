@@ -460,10 +460,7 @@ class ServerSession final : public std::enable_shared_from_this<ServerSession> {
   void request_stop() noexcept {
     closing_.store(true, std::memory_order_release);
     stop_requested_.store(true, std::memory_order_release);
-    (void)runtime_->notify(control_owner_);
-    for (const auto& lane : lanes_) {
-      (void)runtime_->notify(lane->owner);
-    }
+    notify_all_owners();
   }
 
   void join() noexcept {
@@ -668,6 +665,16 @@ class ServerSession final : public std::enable_shared_from_this<ServerSession> {
   }
 
  private:
+  // A session-wide state change is published outside the poll path, so every
+  // worker running one of this session's pollers has to be woken for it. A
+  // parked worker would otherwise observe it only after the park timeout.
+  void notify_all_owners() noexcept {
+    for (const auto& lane : lanes_) {
+      (void)runtime_->notify(lane->owner);
+    }
+    (void)runtime_->notify(control_owner_);
+  }
+
   static void fail(Completion& completion, int error) noexcept {
     completion.descriptor.status = -detail::errno_error(error).value();
     completion.descriptor.result_length = 0;
@@ -1649,13 +1656,7 @@ class ServerSession final : public std::enable_shared_from_this<ServerSession> {
     }
     closing_.store(true, std::memory_order_release);
     stop_after_flush_.store(true, std::memory_order_release);
-    // A parked lane worker observes stop_after_flush_ only when it next polls.
-    // Wake every owner so a graceful shutdown drains without waiting for the
-    // bounded park timeout.
-    for (const auto& lane : lanes_) {
-      (void)runtime_->notify(lane->owner);
-    }
-    (void)runtime_->notify(control_owner_);
+    notify_all_owners();
     co_return completion;
   }
 
@@ -1762,27 +1763,35 @@ class ServerSession final : public std::enable_shared_from_this<ServerSession> {
     }
   }
 
-  bool pump_submissions(LaneState& lane) noexcept {
+  // A pump stops either because it ran out of work or because the peer ring it
+  // needs is full. Only the first case leaves the lane idle, and the caller
+  // cannot tell the two apart from `progress` alone.
+  struct PumpResult {
+    bool progress{};
+    bool drained{};
+  };
+
+  PumpResult pump_submissions(LaneState& lane) noexcept {
     bool progress = false;
     for (;;) {
       if (!transport_.submission_ready(lane.lane)) {
-        return progress;
+        return {progress, true};
       }
       CompletionReservation response;
       auto error = transport_.try_reserve_completion(lane.lane, response);
       if (error == make_error_code(TransportErrc::would_block)) {
-        return progress;
+        return {progress, false};
       }
       if (error) {
         request_stop();
-        return true;
+        return {true, false};
       }
       ReceivedIpcSlot submission;
       error = transport_.try_acquire_submission(lane.lane, submission);
       if (error) {
         response.abandon();
         request_stop();
-        return true;
+        return {true, false};
       }
       progress = true;
       const IpcDescriptor descriptor = submission.descriptor();
@@ -1810,7 +1819,7 @@ class ServerSession final : public std::enable_shared_from_this<ServerSession> {
     }
   }
 
-  bool pump_completions(LaneState& lane) noexcept {
+  PumpResult pump_completions(LaneState& lane) noexcept {
     bool progress = drain_completion_inbox(lane);
     while (!lane.completions.empty()) {
       Completion& completion = lane.completions.front();
@@ -1823,16 +1832,12 @@ class ServerSession final : public std::enable_shared_from_this<ServerSession> {
       lane.completions.pop_front();
       if (error) {
         request_stop();
-        return true;
+        return {true, false};
       }
     }
-    return progress;
-  }
-
-  bool completions_empty(LaneState& lane) noexcept {
-    (void)drain_completion_inbox(lane);
-    return lane.completions.empty() &&
-           lane.completion_inbox.empty();
+    // A completion queued by another worker after this point rings the lane
+    // owner's notify, which cancels the park it would otherwise consent to.
+    return {progress, lane.completion_inbox.empty()};
   }
 
   bool discard_completions(LaneState& lane) noexcept {
@@ -1909,10 +1914,15 @@ class ServerSession final : public std::enable_shared_from_this<ServerSession> {
       return Runtime::PollState::idle;
     }
     bool progress = false;
+    bool submissions_drained = false;
+    bool completions_drained = false;
     bool forced_stop = stop_requested_.load(std::memory_order_acquire);
     if (!forced_stop) {
-      progress |= pump_submissions(lane);
-      progress |= pump_completions(lane);
+      const PumpResult submissions = pump_submissions(lane);
+      const PumpResult completions = pump_completions(lane);
+      progress = submissions.progress || completions.progress;
+      submissions_drained = submissions.drained;
+      completions_drained = completions.drained;
     } else {
       progress |= discard_completions(lane);
     }
@@ -1927,9 +1937,11 @@ class ServerSession final : public std::enable_shared_from_this<ServerSession> {
       if (forced_stop) {
         progress |= discard_completions(lane);
       } else {
-        progress |= pump_completions(lane);
+        const PumpResult completions = pump_completions(lane);
+        progress |= completions.progress;
+        completions_drained = completions.drained;
       }
-      if (forced_stop || completions_empty(lane)) {
+      if (forced_stop || completions_drained) {
         // Retirement can remove the registry owner as soon as control sees
         // drained. Pin only this one terminal callback; steady polling remains
         // free of shared_ptr traffic.
@@ -1947,13 +1959,12 @@ class ServerSession final : public std::enable_shared_from_this<ServerSession> {
       return Runtime::PollState::progress;
     }
     // A submission arrives from a separate process, so only the doorbell can
-    // announce it to a parked worker. Report idle once the submission ring is
-    // empty, every dispatched request has completed, and no completion is left
-    // to publish; the park guard then arms the doorbell before the worker
-    // sleeps.
-    if (idle_park_ && !transport_.submission_ready(lane.lane) &&
-        lane.inflight.load(std::memory_order_acquire) == 0 &&
-        completions_empty(lane)) {
+    // announce it to a parked worker. Report idle once the pumps above found
+    // the submission ring empty and nothing left to publish, and every
+    // dispatched request has completed; the park guard then arms the doorbell
+    // before the worker sleeps.
+    if (idle_park_ && submissions_drained && completions_drained &&
+        lane.inflight.load(std::memory_order_acquire) == 0) {
       return Runtime::PollState::idle;
     }
     return Runtime::PollState::busy;

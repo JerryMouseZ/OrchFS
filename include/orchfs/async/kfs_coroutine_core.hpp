@@ -30,7 +30,9 @@ class KfsCoroutineCore final : public AsyncFilesystem {
  public:
   // read_cache_bytes is the total DRAM budget for device-backed blocks, split
   // evenly between inode-owner workers. Zero keeps the read and write paths
-  // free of any cache lookup, which is the configured default.
+  // free of any cache lookup, which is the configured default. A non-zero
+  // budget the machine cannot back is reported as an invalid argument rather
+  // than started without the cache it asked for.
   [[nodiscard]] static Result<std::shared_ptr<KfsCoroutineCore>> create(
       Runtime& runtime, DurabilityMode durability = DurabilityMode::posix,
       std::size_t read_cache_bytes = 0);

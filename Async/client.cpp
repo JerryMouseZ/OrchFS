@@ -42,12 +42,6 @@ struct GateGuard final {
   ~GateGuard() { gate->clear(std::memory_order_release); }
 };
 
-// True only when the named environment variable is exactly "1".
-bool env_flag_enabled(const char* name) noexcept {
-  const char* value = std::getenv(name);
-  return value != nullptr && value[0] == '1' && value[1] == '\0';
-}
-
 struct RpcReply {
   IpcDescriptor descriptor;
   std::vector<std::byte> payload;
@@ -312,8 +306,13 @@ class Session final : public std::enable_shared_from_this<Session> {
     std::atomic_flag transport_gate = ATOMIC_FLAG_INIT;
     std::atomic<bool> peer_failure_checked{false};
     std::atomic<bool> drained{false};
-    // The map is lane-owner local, but Pending control blocks can release on
-    // either the completion worker or the resumed coroutine's worker.
+    // transport_gate serializes every access to `pending`, and therefore every
+    // allocation from its unsynchronized pool. External blocking callers insert
+    // under the gate, and the owner poller takes the gate before its completion
+    // pump and still holds it when it evaluates the trailing emptiness check.
+    // Nothing enforces this invariant, so any new reader of the map has to take
+    // the gate as well. Pending control blocks are separate: they can release
+    // on either the completion worker or the resumed coroutine's worker.
     std::pmr::unsynchronized_pool_resource pending_map_pool;
     std::pmr::synchronized_pool_resource pending_control_pool;
     std::pmr::unordered_map<std::uint64_t, std::shared_ptr<Pending>> pending{
@@ -321,14 +320,35 @@ class Session final : public std::enable_shared_from_this<Session> {
     std::deque<std::shared_ptr<Pending>> outbound;
   };
 
+  // Releases a lane's direct-holder reservation on scope exit. The count tells
+  // the owner poller that an external blocking caller holds this lane.
+  struct DirectHolderGuard final {
+    LaneState* lane;
+    ~DirectHolderGuard() {
+      lane->direct_holders.fetch_sub(1, std::memory_order_acq_rel);
+    }
+  };
+
+  // Releases a lane's submitter reservation on scope exit and publishes the
+  // 1 -> 0 transition the lane drain waits for.
+  struct SubmitterGuard final {
+    LaneState* lane;
+    ~SubmitterGuard() {
+      if (lane->active_submitters.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        lane->active_submitters.notify_all();
+      }
+    }
+  };
+
  public:
 
   static Result<std::shared_ptr<Session>> create(Runtime& runtime,
-                                                 ClientTransport transport) {
+                                                 ClientTransport transport,
+                                                 bool direct_poll) {
     std::shared_ptr<Session> session;
     try {
       session = std::shared_ptr<Session>(
-          new Session(runtime, std::move(transport)));
+          new Session(runtime, std::move(transport), direct_poll));
       const auto error = session->start();
       if (error) {
         return Result<std::shared_ptr<Session>>::failure(error);
@@ -650,22 +670,6 @@ class Session final : public std::enable_shared_from_this<Session> {
   Result<ReceivedIpcSlot> direct_blocking_centralized(
       LaneState& lane, std::uint32_t selected_lane, Opcode opcode,
       RpcRequest request, std::span<const std::byte> request_tail) noexcept {
-    struct DirectHolderGuard final {
-      LaneState* lane;
-      ~DirectHolderGuard() {
-        lane->direct_holders.fetch_sub(1, std::memory_order_acq_rel);
-      }
-    };
-    struct SubmitterGuard final {
-      LaneState* lane;
-      ~SubmitterGuard() {
-        if (lane->active_submitters.fetch_sub(
-                1, std::memory_order_acq_rel) == 1) {
-          lane->active_submitters.notify_all();
-        }
-      }
-    };
-
     BlockingCall call;
     {
       GateGuard gate_guard{&lane.transport_gate};
@@ -676,11 +680,15 @@ class Session final : public std::enable_shared_from_this<Session> {
             std::make_error_code(std::errc::not_connected));
       }
 
-      auto created = make_header_pending(opcode, request, request_tail, {});
-      if (!created) {
-        return Result<ReceivedIpcSlot>::failure(created.error());
+      const auto& pending = caller_pending();
+      if (!pending) {
+        return Result<ReceivedIpcSlot>::failure(
+            std::make_error_code(std::errc::not_enough_memory));
       }
-      auto pending = std::move(created).value();
+      if (const auto error = fill_header_pending(*pending, opcode, request,
+                                                 request_tail, {})) {
+        return Result<ReceivedIpcSlot>::failure(error);
+      }
       pending->blocking_call = &call;
       pending->lane = selected_lane;
       pending->resume_worker = lane.owner;
@@ -725,13 +733,11 @@ class Session final : public std::enable_shared_from_this<Session> {
     }
 
     // The lane-owner poller drains this lane and reports busy while the entry
-    // is pending. Wake it in case it parked before the submission; also wake
-    // the control poller when it runs on another worker so peer-death health
-    // checks proceed while this request is outstanding.
+    // is pending. Wake it in case it parked before the submission. The control
+    // poller needs no wake of its own: outstanding_ was published above, so its
+    // next poll - at the latest one park timeout away - already sees the
+    // session as non-idle and keeps probing peer liveness from there.
     (void)runtime_->notify(lane.owner);
-    if (control_owner_ != lane.owner) {
-      (void)runtime_->notify(control_owner_);
-    }
 
     const std::size_t spin_count = runtime_->begin_blocking_wait();
     call.wait(spin_count);
@@ -742,7 +748,7 @@ class Session final : public std::enable_shared_from_this<Session> {
     return Result<ReceivedIpcSlot>::success(std::move(call.completion));
   }
 
-  // Fallback wait strategy behind ORCHFS_CLIENT_DIRECT_POLL: the caller holds
+  // Fallback wait strategy behind ClientOptions::direct_poll: the caller holds
   // the transport_gate across the whole round trip and busy-polls the
   // completion queue itself. The gate of `lane` is held on entry.
   Result<ReceivedIpcSlot> direct_blocking_poll(
@@ -750,31 +756,26 @@ class Session final : public std::enable_shared_from_this<Session> {
       std::span<const std::byte> request_tail) noexcept {
     GateGuard gate_guard{&lane.transport_gate};
     lane.direct_holders.fetch_add(1, std::memory_order_acq_rel);
-    struct DirectHolderGuard final {
-      LaneState* lane;
-      ~DirectHolderGuard() {
-        lane->direct_holders.fetch_sub(1, std::memory_order_acq_rel);
-      }
-    } direct_holder_guard{&lane};
+    DirectHolderGuard direct_holder_guard{&lane};
 
     if (!accepting_.load(std::memory_order_acquire)) {
       return Result<ReceivedIpcSlot>::failure(
           std::make_error_code(std::errc::not_connected));
     }
     lane.active_submitters.fetch_add(1, std::memory_order_acq_rel);
+    SubmitterGuard submitter_guard{&lane};
     outstanding_.fetch_add(1, std::memory_order_acq_rel);
-    struct CounterGuard final {
-      Session* session;
-      LaneState* lane;
-      ~CounterGuard() {
-        session->outstanding_.fetch_sub(1, std::memory_order_acq_rel);
-        if (lane->active_submitters.fetch_sub(
-                1, std::memory_order_acq_rel) == 1) {
-          lane->active_submitters.notify_all();
-        }
-      }
-    } counter_guard{this, &lane};
+    auto result = direct_poll_round_trip(lane, opcode, request, request_tail);
+    outstanding_.fetch_sub(1, std::memory_order_acq_rel);
+    return result;
+  }
 
+  // Submits one direct request and consumes the lane's completion queue until
+  // its reply arrives. The caller holds the transport_gate and the lane's
+  // submitter and outstanding_ reservations across the whole round trip.
+  Result<ReceivedIpcSlot> direct_poll_round_trip(
+      LaneState& lane, Opcode opcode, RpcRequest request,
+      std::span<const std::byte> request_tail) noexcept {
     request.schema_version = kRpcSchemaVersion;
     request.path1_length = 0;
     request.path2_length = 0;
@@ -841,33 +842,43 @@ class Session final : public std::enable_shared_from_this<Session> {
     }
   }
 
-  Result<std::shared_ptr<Pending>> make_header_pending(
-      Opcode opcode, RpcRequest request,
+  std::error_code fill_header_pending(
+      Pending& pending, Opcode opcode, RpcRequest request,
       std::span<const std::byte> request_tail,
-      std::span<std::byte> response_target) {
+      std::span<std::byte> response_target) noexcept {
     const std::size_t data_size = request_tail.size();
     if (sizeof(RpcRequest) > config_.data_slot_size ||
         data_size > config_.data_slot_size - sizeof(RpcRequest)) {
-      return Result<std::shared_ptr<Pending>>::failure(
-          std::make_error_code(std::errc::message_size));
+      return std::make_error_code(std::errc::message_size);
     }
     request.schema_version = kRpcSchemaVersion;
     request.path1_length = 0;
     request.path2_length = 0;
     request.data_length = static_cast<std::uint32_t>(data_size);
 
+    std::memcpy(pending.inline_request.data(), &request, sizeof(request));
+    pending.uses_inline_request = true;
+    pending.descriptor.opcode = opcode;
+    pending.descriptor.flags = DescriptorFlag::request |
+                               DescriptorFlag::has_payload;
+    pending.descriptor.payload_length =
+        static_cast<std::uint32_t>(sizeof(RpcRequest) + data_size);
+    pending.request_tail = request_tail;
+    pending.response_target = response_target;
+    pending.direct_response = !response_target.empty();
+    return {};
+  }
+
+  Result<std::shared_ptr<Pending>> make_header_pending(
+      Opcode opcode, RpcRequest request,
+      std::span<const std::byte> request_tail,
+      std::span<std::byte> response_target) {
     try {
       auto pending = make_pending();
-      std::memcpy(pending->inline_request.data(), &request, sizeof(request));
-      pending->uses_inline_request = true;
-      pending->descriptor.opcode = opcode;
-      pending->descriptor.flags = DescriptorFlag::request |
-                                  DescriptorFlag::has_payload;
-      pending->descriptor.payload_length =
-          static_cast<std::uint32_t>(sizeof(RpcRequest) + data_size);
-      pending->request_tail = request_tail;
-      pending->response_target = response_target;
-      pending->direct_response = !response_target.empty();
+      if (const auto error = fill_header_pending(
+              *pending, opcode, request, request_tail, response_target)) {
+        return Result<std::shared_ptr<Pending>>::failure(error);
+      }
       return Result<std::shared_ptr<Pending>>::success(std::move(pending));
     } catch (const std::bad_alloc&) {
       return Result<std::shared_ptr<Pending>>::failure(
@@ -875,6 +886,32 @@ class Session final : public std::enable_shared_from_this<Session> {
     } catch (...) {
       std::terminate();
     }
+  }
+
+  // A direct blocking caller is an external thread with at most one request in
+  // flight, and it does not return until the lane owner has published that
+  // request's completion. One reset Pending per thread therefore serves every
+  // direct call the thread makes, which keeps the path free of per-request
+  // allocation. The shared_ptr exists only so the owner can hold the entry
+  // until it is finished with it: the owner's last read of any Pending field
+  // precedes the readiness store the caller waits on, so the caller can reset
+  // the object on its next call while the owner still holds a reference. An
+  // empty result reports an allocation failure on the calling thread's first
+  // direct call.
+  [[nodiscard]] static const std::shared_ptr<Pending>&
+  caller_pending() noexcept {
+    static thread_local std::shared_ptr<Pending> pending;
+    if (pending) {
+      *pending = Pending{};
+      return pending;
+    }
+    try {
+      pending = std::make_shared<Pending>();
+    } catch (const std::bad_alloc&) {
+    } catch (...) {
+      std::terminate();
+    }
+    return pending;
   }
 
   std::shared_ptr<Pending> make_pending() {
@@ -890,12 +927,11 @@ class Session final : public std::enable_shared_from_this<Session> {
     return std::make_shared<Pending>();
   }
 
-  Session(Runtime& runtime, ClientTransport transport)
+  Session(Runtime& runtime, ClientTransport transport, bool direct_poll)
       : runtime_(&runtime), transport_(std::move(transport)),
         config_(transport_.config()),
         control_owner_(runtime.owner_for(transport_.client_id())),
-        direct_poll_(env_flag_enabled("ORCHFS_CLIENT_DIRECT_POLL") ||
-                     runtime.worker_count() == 0) {
+        direct_poll_(direct_poll) {
     lanes_.reserve(config_.lane_count);
     for (std::uint32_t lane = 0; lane < config_.lane_count; ++lane) {
       lanes_.push_back(std::make_unique<LaneState>(
@@ -1460,8 +1496,8 @@ class Session final : public std::enable_shared_from_this<Session> {
   TransportConfig config_;
   std::size_t control_owner_{};
   // Selects the caller-side busy-poll wait strategy for direct blocking calls.
-  // Read once at session creation; the default centralizes the wait on the
-  // lane-owner poller.
+  // Fixed for the session; the default centralizes the wait on the lane-owner
+  // poller.
   const bool direct_poll_;
   Runtime::PollRegistration control_registration_;
   std::shared_ptr<Session> keep_alive_;
@@ -1521,9 +1557,11 @@ Task<Result<Client>> Client::connect(Runtime& runtime,
       .ring_capacity = static_cast<std::uint32_t>(options.ring_capacity),
       .data_slot_size = static_cast<std::uint32_t>(options.data_slot_size),
   };
+  const bool direct_poll = options.direct_poll;
   ORCHFS_TRY(transport, co_await ConnectAwaiter(
       runtime, std::move(options.endpoint), config));
-  ORCHFS_TRY(session, Session::create(runtime, std::move(transport)));
+  ORCHFS_TRY(session,
+             Session::create(runtime, std::move(transport), direct_poll));
   co_return Result<Client>::success(Client(std::move(session)));
 }
 

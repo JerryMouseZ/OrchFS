@@ -373,14 +373,12 @@ public:
                   orchfs_spdk_device_completion_fn callback,
                   void *context) noexcept {
     std::size_t poller = 0;
-    bool remote_owner = false;
-    const int owner_error = select_poller(offset, poller, remote_owner);
+    const int owner_error = select_poller(offset, poller);
     if (owner_error != 0) {
       return owner_error;
     }
     return submit_admitted(
-        poller, remote_owner, callback, context,
-        [&](auto tracked, void *tracked_context) {
+        poller, callback, context, [&](auto tracked, void *tracked_context) {
           return orchfs_spdk_submit_read(backend_, poller, offset, destination,
                                          length, tracked, tracked_context);
         });
@@ -390,14 +388,12 @@ public:
                    orchfs_spdk_device_completion_fn callback,
                    void *context) noexcept {
     std::size_t poller = 0;
-    bool remote_owner = false;
-    const int owner_error = select_poller(offset, poller, remote_owner);
+    const int owner_error = select_poller(offset, poller);
     if (owner_error != 0) {
       return owner_error;
     }
     return submit_admitted(
-        poller, remote_owner, callback, context,
-        [&](auto tracked, void *tracked_context) {
+        poller, callback, context, [&](auto tracked, void *tracked_context) {
           return orchfs_spdk_submit_write(backend_, poller, offset, source,
                                           length, tracked, tracked_context);
         });
@@ -406,12 +402,11 @@ public:
   int submit_flush(orchfs_spdk_device_completion_fn callback,
                    void *context) noexcept {
     std::size_t poller = 0;
-    bool remote_owner = false;
-    const int owner_error = select_poller(0, poller, remote_owner);
+    const int owner_error = select_poller(0, poller);
     if (owner_error != 0) {
       return owner_error;
     }
-    return submit_admitted(poller, remote_owner, callback, context,
+    return submit_admitted(poller, callback, context,
                            [&](auto tracked, void *tracked_context) {
                              return orchfs_spdk_submit_flush(
                                  backend_, poller, tracked, tracked_context);
@@ -599,7 +594,7 @@ private:
   }
 
   template <typename Submit>
-  int submit_tracked(std::size_t poller, bool remote_owner,
+  int submit_tracked(std::size_t poller,
                      orchfs_spdk_device_completion_fn callback, void *context,
                      Submit &&submit) noexcept {
     if (callback == nullptr || poller >= poller_cpus_.size()) {
@@ -630,18 +625,22 @@ private:
       release_tracked(completion);
       return error;
     }
-    if (remote_owner) {
-      /* The request is already published in the qpair inbox, so the owner's
-       * wake epoch advances after it and the notification cannot be lost
-       * against a concurrent park. Without it a parked owner would not see the
-       * handoff until its next park timeout. */
+    /* start_runtime_pollers() registers qpair N on Runtime worker N, so a
+     * poller that differs from the submitting worker is a handoff into another
+     * worker's inbox. The request is already published there, so the owner's
+     * wake epoch advances after it and the notification cannot be lost against
+     * a concurrent park. Without it a parked owner would not see the handoff
+     * until its next park timeout. Standalone callers poll their own qpairs and
+     * have no owner to wake. */
+    if (runtime_ != nullptr &&
+        poller != orchfs::async::Runtime::current_worker()) {
       (void)runtime_->notify(poller);
     }
     return 0;
   }
 
   template <typename Submit>
-  int submit_admitted(std::size_t poller, bool remote_owner,
+  int submit_admitted(std::size_t poller,
                       orchfs_spdk_device_completion_fn callback, void *context,
                       Submit &&submit) noexcept {
     if (!accepting_.load(std::memory_order_acquire)) {
@@ -656,8 +655,7 @@ private:
     }
     const int error = backend_ == nullptr
                           ? ENODEV
-                          : submit_tracked(poller, remote_owner, callback,
-                                           context,
+                          : submit_tracked(poller, callback, context,
                                            std::forward<Submit>(submit));
     if (active_submitters_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
       active_submitters_.notify_all();
@@ -800,12 +798,7 @@ private:
     ready_pollers_.notify_all();
   }
 
-  /* start_runtime_pollers() registers qpair N on Runtime worker N, so a
-   * selected poller that differs from the submitting worker identifies a
-   * handoff into another worker's inbox and reports remote_owner. Standalone
-   * callers poll their own qpairs and have no owner to wake. */
-  int select_poller(uint64_t offset, std::size_t &poller,
-                    bool &remote_owner) const noexcept {
+  int select_poller(uint64_t offset, std::size_t &poller) const noexcept {
     if (runtime_ != nullptr) {
       if (orchfs::async::Runtime::current() != runtime_) {
         return EPERM;
@@ -816,12 +809,10 @@ private:
         return EPERM;
       }
       poller = orchfs_spdk_worker_to_poller(worker, poller_cpus_.size());
-      remote_owner = poller != worker;
       return 0;
     }
     poller = static_cast<std::size_t>((offset / kPollerStripeBytes) %
                                       poller_cpus_.size());
-    remote_owner = false;
     return 0;
   }
 

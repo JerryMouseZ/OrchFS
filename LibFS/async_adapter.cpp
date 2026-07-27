@@ -54,9 +54,18 @@ constexpr int kMaximumLocalFd = 1048575;
 constexpr std::size_t kDirectoryBatchSize = 256;
 constexpr std::uint64_t kDirectoryTokenMagic = 0x4f52434844495231ULL;
 
+// An unset or empty variable keeps the fallback; any other value except "0"
+// enables the knob.
+bool configured_flag(const char *name, bool fallback) noexcept {
+  const char *value = std::getenv(name);
+  if (!value || !*value) {
+    return fallback;
+  }
+  return std::strcmp(value, "0") != 0;
+}
+
 bool repro_leveldb_lock_noop_enabled() noexcept {
-  const char *value = std::getenv("ORCHFS_REPRO_LEVELDB_LOCK_NOOP");
-  return value != nullptr && *value != '\0' && std::strcmp(value, "0") != 0;
+  return configured_flag("ORCHFS_REPRO_LEVELDB_LOCK_NOOP", false);
 }
 
 // Application threads may wait for a POSIX call, but they must never create
@@ -879,6 +888,8 @@ extern "C" int orchfs_async_adapter_init(void) {
         "ORCHFS_IPC_RING_CAPACITY", client_options.ring_capacity);
     client_options.data_slot_size = configured_size(
         "ORCHFS_IPC_DATA_SLOT_SIZE", client_options.data_slot_size);
+    client_options.direct_poll = configured_flag(
+        "ORCHFS_CLIENT_DIRECT_POLL", client_options.direct_poll);
     auto connected = run(
         *adapter.runtime,
         Client::connect(*adapter.runtime, std::move(client_options)));

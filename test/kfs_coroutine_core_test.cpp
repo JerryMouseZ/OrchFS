@@ -1001,6 +1001,479 @@ extern "C" int orchfs_migration_has_pending(void) {
   return migration_candidate.load(std::memory_order_acquire) ? 1 : 0;
 }
 
+namespace {
+
+constexpr std::size_t kCacheBlocks = 64;
+constexpr std::size_t kCacheFixtureSize = 4 * kBlockSize;
+
+std::shared_ptr<orchfs::async::KfsCoroutineCore> cached_core(
+    orchfs::async::Runtime& runtime, std::size_t blocks) {
+  auto result = orchfs::async::KfsCoroutineCore::create(
+      runtime, orchfs::async::DurabilityMode::strict, blocks * kBlockSize);
+  require(static_cast<bool>(result), "read-cache KFS core create failed");
+  return std::move(result).value();
+}
+
+std::size_t device_reads() {
+  return device_read_count.load(std::memory_order_acquire);
+}
+
+// Reset the four-block SSD fixture and open a cached core over it.
+std::shared_ptr<orchfs::async::KfsCoroutineCore> cached_fixture_core(
+    orchfs::async::Runtime& runtime) {
+  reset_ssd(kCacheFixtureSize);
+  return cached_core(runtime, kCacheBlocks);
+}
+
+// Read the whole fixture file so every block becomes resident in the shard,
+// and report the bytes it held.
+std::vector<std::byte> warm_fixture(
+    orchfs::async::Runtime& runtime,
+    const std::shared_ptr<orchfs::async::KfsCoroutineCore>& core,
+    std::string_view message) {
+  std::vector<std::byte> content(kCacheFixtureSize);
+  auto warm_read = run(runtime, core->read(kInode, 0, content));
+  require(warm_read && warm_read.value() == content.size(), message);
+  return content;
+}
+
+void test_cache_disabled_read_path(orchfs::async::Runtime& runtime) {
+  reset_ssd(kCacheFixtureSize);
+  auto disabled_result = orchfs::async::KfsCoroutineCore::create(runtime);
+  require(static_cast<bool>(disabled_result),
+          "cache-disabled KFS core create failed");
+  auto disabled_core = std::move(disabled_result).value();
+  std::vector<std::byte> disabled(kBlockSize);
+  reset_device_read_observation();
+  auto first = run(runtime, disabled_core->read(kInode, 0, disabled));
+  require(first && first.value() == disabled.size() &&
+              std::equal(disabled.begin(), disabled.end(), device.begin()),
+          "cache-disabled read returned the wrong bytes");
+  const auto cold = device_reads();
+  require(cold != 0, "cache-disabled read did not reach the device");
+  auto second = run(runtime, disabled_core->read(kInode, 0, disabled));
+  require(second && device_reads() == 2 * cold,
+          "cache-disabled core retained a block in DRAM");
+  require(disabled_core->attach_device_memory() &&
+              dma_registrations.load(std::memory_order_acquire) == 0,
+          "cache-disabled core registered a DMA region");
+}
+
+void test_read_cache_deferred_dma(orchfs::async::Runtime& runtime) {
+  reset_ssd(kCacheFixtureSize);
+  // The KFS opens its device seam after constructing the core, so the arena
+  // has to register on the deferred attach rather than only at construction.
+  // A host whose hugetlb pool cannot back the arena reports ENOTSUP and
+  // registers nothing, because the device only accepts pinned huge pages.
+  dma_registration_error.store(ENODEV, std::memory_order_release);
+  auto late_core = cached_core(runtime, kCacheBlocks);
+  require(dma_registrations.load(std::memory_order_acquire) == 0,
+          "read cache arena registered before the device seam opened");
+  dma_registration_error.store(0, std::memory_order_release);
+  auto attached = late_core->attach_device_memory();
+  const bool dma_capable = static_cast<bool>(attached);
+  require(dma_capable || attached.error().value() == ENOTSUP,
+          "read cache DMA attach failed for an unexpected reason");
+  const std::size_t expected_regions = dma_capable ? 1 : 0;
+  require(dma_registrations.load(std::memory_order_acquire) ==
+              expected_regions,
+          "deferred read cache DMA registration did not match the arena");
+  require(static_cast<bool>(late_core->attach_device_memory()) ==
+              dma_capable &&
+          dma_registrations.load(std::memory_order_acquire) ==
+              expected_regions,
+          "deferred read cache DMA registration ran twice");
+  require(late_core->detach_device_memory() &&
+              dma_registrations.load(std::memory_order_acquire) == 0,
+          "read cache DMA region survived its explicit detach");
+  require(late_core->detach_device_memory() &&
+              dma_registrations.load(std::memory_order_acquire) == 0,
+          "read cache DMA detach ran twice");
+  std::vector<std::byte> bytes(kBlockSize);
+  auto read = run(runtime, late_core->read(kInode, 0, bytes));
+  require(read && read.value() == bytes.size() &&
+              std::equal(bytes.begin(), bytes.end(), device.begin()),
+          "read from a late-registered cache arena returned wrong bytes");
+}
+
+void test_read_cache_reported_capacity(orchfs::async::Runtime& runtime) {
+  // A power-of-two set count rounds the budget down, so the capacity that
+  // was actually reserved is reported instead of silently discarded.
+  const std::size_t workers = runtime.worker_count();
+  auto exact_core = cached_core(runtime, kCacheBlocks);
+  require(exact_core->read_cache_bytes() == kCacheBlocks * kBlockSize,
+          "an exactly divisible read cache budget was not reserved whole");
+  const std::size_t awkward = 15 * workers;
+  auto trimmed_core = cached_core(runtime, awkward);
+  require(trimmed_core->read_cache_bytes() <= awkward * kBlockSize &&
+              4 * trimmed_core->read_cache_bytes() >=
+                  3 * awkward * kBlockSize,
+          "a non-power-of-two read cache budget lost most of the arena");
+  auto disabled_result = orchfs::async::KfsCoroutineCore::create(runtime);
+  require(disabled_result && disabled_result.value()->read_cache_bytes() == 0,
+          "a disabled read cache reported a capacity");
+  auto oversized = orchfs::async::KfsCoroutineCore::create(
+      runtime, orchfs::async::DurabilityMode::strict,
+      std::numeric_limits<std::size_t>::max() / 2);
+  require(!oversized,
+          "a read cache budget larger than the machine's RAM was accepted");
+}
+
+void test_cached_mixed_tier_reads(orchfs::async::Runtime& runtime) {
+  reset_ssd(3 * kBlockSize);
+  file_state.blocks[1] = virtual_block(1);
+  for (std::size_t index = 0; index < kBlockSize; ++index) {
+    pmem[kBlockSize + index] = static_cast<std::byte>((index * 7 + 3) % 251);
+  }
+  std::vector<std::byte> expected(3 * kBlockSize);
+  std::copy_n(device.begin(), expected.size(), expected.begin());
+  std::copy_n(pmem.begin() + kBlockSize, kBlockSize,
+              expected.begin() + kBlockSize);
+
+  auto mixed_core = cached_core(runtime, kCacheBlocks);
+  std::vector<std::byte> mixed(3 * kBlockSize);
+  reset_device_read_observation();
+  auto cold = run(runtime, mixed_core->read(kInode, 0, mixed));
+  require(cold && cold.value() == mixed.size() && mixed == expected,
+          "cold read across the PMEM/SSD boundary returned wrong bytes");
+  require(device_reads() != 0,
+          "cold read across the PMEM/SSD boundary skipped the device");
+  reset_device_read_observation();
+  std::fill(mixed.begin(), mixed.end(), std::byte{});
+  auto warm = run(runtime, mixed_core->read(kInode, 0, mixed));
+  require(warm && warm.value() == mixed.size() && mixed == expected,
+          "warm read across the PMEM/SSD boundary returned wrong bytes");
+  require(device_reads() == 0,
+          "warm read across the PMEM/SSD boundary reissued device I/O");
+
+  std::vector<std::byte> unaligned(100);
+  auto unaligned_read = run(runtime, mixed_core->read(kInode, 5, unaligned));
+  require(unaligned_read && unaligned_read.value() == unaligned.size() &&
+              std::equal(unaligned.begin(), unaligned.end(),
+                         expected.begin() + 5),
+          "unaligned cached read returned the wrong bytes");
+  std::vector<std::byte> spanning(kBlockSize);
+  auto spanning_read = run(
+      runtime, mixed_core->read(kInode, kBlockSize - 16, spanning));
+  require(spanning_read && spanning_read.value() == spanning.size() &&
+              std::equal(spanning.begin(), spanning.end(),
+                         expected.begin() + kBlockSize - 16),
+          "cached read spanning a tier boundary returned the wrong bytes");
+  std::vector<std::byte> tail(100);
+  auto short_read = run(
+      runtime, mixed_core->read(kInode, 3 * kBlockSize - 10, tail));
+  require(short_read && short_read.value() == 10 &&
+              std::equal(tail.begin(), tail.begin() + 10,
+                         expected.end() - 10),
+          "cached read at EOF did not report a short read");
+  auto empty_read = run(runtime, mixed_core->read(kInode, 3 * kBlockSize,
+                                                   tail));
+  require(empty_read && empty_read.value() == 0,
+          "cached read past EOF returned data");
+  require(device_reads() == 0,
+          "cached partial reads reissued device I/O");
+}
+
+void test_cached_full_block_overwrite(orchfs::async::Runtime& runtime) {
+  auto overwrite_core = cached_fixture_core(runtime);
+  (void)warm_fixture(runtime, overwrite_core,
+                     "full-block overwrite fixture read failed");
+  std::vector<std::byte> replacement(kBlockSize, std::byte{0x5c});
+  auto written = run(
+      runtime, overwrite_core->write(kInode, kBlockSize, replacement, false));
+  require(written && written.value().bytes == replacement.size(),
+          "full-block overwrite failed");
+  reset_device_read_observation();
+  std::vector<std::byte> after(kBlockSize);
+  auto after_read = run(
+      runtime, overwrite_core->read(kInode, kBlockSize, after));
+  require(after_read && after == replacement,
+          "full-block overwrite left a stale cached block");
+  require(device_reads() == 0,
+          "full-block overwrite dropped its cached block instead of "
+          "refreshing it");
+}
+
+void test_cached_partial_write(orchfs::async::Runtime& runtime) {
+  auto partial_core = cached_fixture_core(runtime);
+  auto expected = warm_fixture(runtime, partial_core,
+                               "partial write fixture read failed");
+  std::vector<std::byte> patch(100, std::byte{0x2d});
+  auto written = run(runtime, partial_core->write(kInode, 5, patch, false));
+  require(written && written.value().bytes == patch.size(),
+          "partial STRATA write failed");
+  std::copy(patch.begin(), patch.end(), expected.begin() + 5);
+  reset_device_read_observation();
+  std::vector<std::byte> after(4 * kBlockSize);
+  auto after_read = run(runtime, partial_core->read(kInode, 0, after));
+  require(after_read && after == expected,
+          "partial write left a stale cached block");
+  require(device_reads() != 0,
+          "partial write did not invalidate its cached block");
+}
+
+void test_cached_merge_page(orchfs::async::Runtime& runtime) {
+  auto merge_core = cached_fixture_core(runtime);
+  for (std::size_t segment = 0; segment < 12; ++segment) {
+    std::array<std::byte, 1> byte{static_cast<std::byte>(0x70 + segment)};
+    auto segment_write = run(runtime, merge_core->write(kInode, 1, byte,
+                                                        false));
+    require(static_cast<bool>(segment_write),
+            "cached STRATA saturation setup write failed");
+  }
+  std::int16_t segment_count{};
+  std::memcpy(&segment_count,
+              pmem.data() + file_state.blocks[0].metadata[0],
+              sizeof(segment_count));
+  require(segment_count == 12,
+          "cached STRATA saturation setup did not fill the segment table");
+  auto expected = warm_fixture(runtime, merge_core,
+                               "MergePage fixture read failed");
+  std::vector<std::byte> source(kBlockSize + 1, std::byte{0x7e});
+  auto written = run(runtime, merge_core->write(kInode, 1, source, false));
+  require(written && written.value().bytes == source.size(),
+          "MergePage write failed");
+  std::memcpy(&segment_count,
+              pmem.data() + file_state.blocks[0].metadata[0],
+              sizeof(segment_count));
+  require(segment_count == 1,
+          "cached MergePage did not reset the saturated segment table");
+  std::copy(source.begin(), source.end(), expected.begin() + 1);
+  std::vector<std::byte> after(4 * kBlockSize);
+  auto after_read = run(runtime, merge_core->read(kInode, 0, after));
+  require(after_read && after == expected,
+          "MergePage left a stale cached block");
+}
+
+void test_cached_uncertain_mapping_retirement(orchfs::async::Runtime& runtime) {
+  // A large unaligned overwrite leaves the mapping uncertain, which is the
+  // retirement an unlink, a rename replacement, and an orphan release also
+  // take; blocks outside the written range must not survive it.
+  auto retire_core = cached_fixture_core(runtime);
+  (void)warm_fixture(runtime, retire_core, "retirement fixture read failed");
+  std::vector<std::byte> source(2 * kBlockSize, std::byte{0x11});
+  auto written = run(runtime, retire_core->write(kInode, 1, source, false));
+  require(written && written.value().bytes == source.size(),
+          "retirement fixture write failed");
+  reset_device_read_observation();
+  std::vector<std::byte> untouched(kBlockSize);
+  auto untouched_read = run(
+      runtime, retire_core->read(kInode, 3 * kBlockSize, untouched));
+  require(untouched_read && untouched_read.value() == untouched.size() &&
+              std::equal(untouched.begin(), untouched.end(),
+                         device.begin() + 3 * kBlockSize),
+          "retired block did not refill from the device");
+  require(device_reads() != 0,
+          "an uncertain mapping kept cached blocks outside the write");
+}
+
+void test_cached_truncate(orchfs::async::Runtime& runtime) {
+  auto truncate_core = cached_fixture_core(runtime);
+  (void)warm_fixture(runtime, truncate_core, "truncate fixture read failed");
+  auto shrunk = run(runtime, truncate_core->truncate(kInode, kBlockSize));
+  require(static_cast<bool>(shrunk), "truncate shrink failed");
+  auto regrown = run(runtime, truncate_core->truncate(kInode,
+                                                      4 * kBlockSize));
+  require(static_cast<bool>(regrown), "truncate grow failed");
+  std::vector<std::byte> regrown_bytes(3 * kBlockSize);
+  auto regrown_read = run(
+      runtime, truncate_core->read(kInode, kBlockSize, regrown_bytes));
+  require(regrown_read && regrown_read.value() == regrown_bytes.size() &&
+              std::all_of(regrown_bytes.begin(), regrown_bytes.end(),
+                          [](std::byte value) {
+                            return value == std::byte{};
+                          }),
+          "truncate grow served bytes from before the shrink");
+  reset_device_read_observation();
+  std::vector<std::byte> head(kBlockSize);
+  auto head_read = run(runtime, truncate_core->read(kInode, 0, head));
+  require(head_read && std::equal(head.begin(), head.end(), device.begin()),
+          "truncated file refilled block zero with the wrong bytes");
+  require(device_reads() != 0,
+          "truncate kept the cached blocks of its inode");
+}
+
+void test_cached_migration(orchfs::async::Runtime& runtime) {
+  reset_ssd(kBlockSize);
+  auto migrate_core = cached_core(runtime, kCacheBlocks);
+  std::vector<std::byte> before(kBlockSize);
+  auto before_read = run(runtime, migrate_core->read(kInode, 0, before));
+  require(before_read &&
+              std::equal(before.begin(), before.end(), device.begin()),
+          "migration fixture read failed");
+  file_state.blocks[0] = virtual_block(0);
+  for (std::size_t index = 0; index < kBlockSize; ++index) {
+    pmem[index] = static_cast<std::byte>((index * 13 + 91) % 241);
+  }
+  migration_candidate.store(true, std::memory_order_release);
+  auto migrated = run(runtime, migrate_core->migrate(1));
+  require(static_cast<bool>(migrated), "cached migration failed");
+  require(file_state.blocks[0].type == ORCHFS_CORE_SSD_BLOCK &&
+              file_state.blocks[0].ssd_offset ==
+                  static_cast<std::int64_t>(2 * kBlockSize),
+          "cached migration did not remap the block");
+  std::vector<std::byte> after(kBlockSize);
+  auto after_read = run(runtime, migrate_core->read(kInode, 0, after));
+  require(after_read &&
+              std::equal(after.begin(), after.end(), pmem.begin()),
+          "migration left a stale cached block");
+}
+
+void test_read_cache_eviction(orchfs::async::Runtime& runtime) {
+  reset_ssd(8 * kBlockSize);
+  // Four slots per worker against an eight-block working set.
+  auto evict_core = cached_core(runtime, 8);
+  std::vector<std::byte> block_bytes(kBlockSize);
+  reset_device_read_observation();
+  for (std::size_t block = 0; block < 4; ++block) {
+    auto read = run(
+        runtime, evict_core->read(kInode, block * kBlockSize, block_bytes));
+    require(read && std::equal(block_bytes.begin(), block_bytes.end(),
+                               device.begin() + block * kBlockSize),
+            "eviction fixture read returned the wrong bytes");
+  }
+  const auto cold = device_reads();
+  require(cold == 4, "eviction fixture did not issue one read per block");
+  auto resident = run(runtime, evict_core->read(kInode, 0, block_bytes));
+  require(resident && device_reads() == cold,
+          "a resident block was refetched from the device");
+  for (std::size_t block = 4; block < 8; ++block) {
+    auto read = run(
+        runtime, evict_core->read(kInode, block * kBlockSize, block_bytes));
+    require(static_cast<bool>(read), "eviction fixture refill read failed");
+  }
+  const auto filled = device_reads();
+  auto evicted = run(runtime, evict_core->read(kInode, 0, block_bytes));
+  require(evicted && device_reads() == filled + 1 &&
+              std::equal(block_bytes.begin(), block_bytes.end(),
+                         device.begin()),
+          "a working set larger than the capacity did not evict");
+}
+
+void test_cached_failed_commit(orchfs::async::Runtime& runtime) {
+  // A commit that fails after the device writes landed leaves content the
+  // cache no longer mirrors, so the failing write has to retire it too.
+  auto failed_core = cached_fixture_core(runtime);
+  (void)warm_fixture(runtime, failed_core, "failed write fixture read failed");
+  std::vector<std::byte> source(2 * kBlockSize, std::byte{0x11});
+  transaction_commit_error.store(EIO, std::memory_order_release);
+  auto written = run(runtime, failed_core->write(kInode, 1, source, false));
+  require(!written && written.error().value() == EIO,
+          "failed write fixture did not report its commit failure");
+  transaction_commit_error.store(0, std::memory_order_release);
+  std::vector<std::byte> after(kBlockSize);
+  auto after_read = run(runtime, failed_core->read(kInode, kBlockSize, after));
+  require(after_read && after_read.value() == after.size() &&
+              std::equal(after.begin(), after.end(),
+                         device.begin() + kBlockSize),
+          "a failed write left a cached block the device no longer holds");
+}
+
+void test_read_cache_concurrent_fills(orchfs::async::Runtime& runtime) {
+  reset_ssd(8 * kBlockSize);
+  // Five concurrent fills against a four-way single set: the fifth finds no
+  // free way and must not take a buffer another fill still writes into.
+  constexpr std::size_t kConcurrent = 5;
+  auto contention_core = cached_core(runtime, 8);
+  std::array<std::vector<std::byte>, kConcurrent> buffers;
+  std::vector<orchfs::async::JoinHandle<
+      orchfs::async::Result<std::size_t>>> handles;
+  device_read_deferred.store(true, std::memory_order_release);
+  for (std::size_t block = 0; block < kConcurrent; ++block) {
+    buffers[block].assign(kBlockSize, std::byte{});
+    auto issued = runtime.submit(
+        contention_core->read(kInode, block * kBlockSize, buffers[block]));
+    require(static_cast<bool>(issued),
+            "concurrent fill fixture read was not submitted");
+    handles.push_back(std::move(issued).value());
+  }
+  await_deferred_reads(kConcurrent);
+  complete_deferred_reads();
+  for (std::size_t block = 0; block < kConcurrent; ++block) {
+    auto joined = std::move(handles[block]).join();
+    require(joined && joined.value() &&
+                joined.value().value() == kBlockSize &&
+                std::equal(buffers[block].begin(), buffers[block].end(),
+                           device.begin() + block * kBlockSize),
+            "concurrent fills shared one cache slot");
+  }
+}
+
+void test_cross_worker_retirement(orchfs::async::Runtime& runtime) {
+  reset_namespace_fixture(2);
+  // The shared epoch only matters when the worker that retires an inode is
+  // not the worker whose shard holds its blocks. A namespace operation runs
+  // under the parent's locks, so it reaches a file the acting lane owns no
+  // shard entry for.
+  constexpr std::size_t kNamespaceBlocks = 2;
+  constexpr std::size_t kNamespaceBytes = kNamespaceBlocks * kBlockSize;
+  const std::size_t root_owner = runtime.owner_for(kInode);
+  const std::size_t peer_owner = runtime.owner_for(kPeerInode);
+  require(peer_owner != root_owner,
+          "the namespace fixture placed the peer on the root's worker");
+  require(runtime.owner_for(kSiblingInode) == root_owner,
+          "the namespace fixture placed the sibling off the root's worker");
+
+  auto cross_core = cached_core(runtime, kCacheBlocks);
+  std::vector<std::byte> peer_bytes(kNamespaceBytes);
+  std::vector<std::byte> sibling_bytes(kNamespaceBytes);
+  auto peer_cold = run(runtime, cross_core->read(kPeerInode, 0, peer_bytes));
+  require(peer_cold && peer_cold.value() == peer_bytes.size() &&
+              std::equal(peer_bytes.begin(), peer_bytes.end(),
+                         device.begin() + kPeerDeviceBase),
+          "cross-worker fixture peer read returned the wrong bytes");
+  auto sibling_cold = run(
+      runtime, cross_core->read(kSiblingInode, 0, sibling_bytes));
+  require(sibling_cold && sibling_cold.value() == sibling_bytes.size() &&
+              std::equal(sibling_bytes.begin(), sibling_bytes.end(),
+                         device.begin() + kSiblingDeviceBase),
+          "cross-worker fixture sibling read returned the wrong bytes");
+
+  std::vector<std::byte> warm(kNamespaceBytes);
+  reset_device_read_observation();
+  auto peer_warm = run(runtime, cross_core->read(kPeerInode, 0, warm));
+  require(peer_warm && warm == peer_bytes && device_reads() == 0,
+          "cross-worker fixture peer blocks were not cached");
+  auto sibling_warm = run(runtime, cross_core->read(kSiblingInode, 0, warm));
+  require(sibling_warm && warm == sibling_bytes && device_reads() == 0,
+          "cross-worker fixture sibling blocks were not cached");
+
+  last_set_size_worker.store(std::numeric_limits<std::size_t>::max(),
+                             std::memory_order_release);
+  auto truncated = run(
+      runtime, cross_core->open("/peer", O_RDWR | O_TRUNC, 0));
+  require(static_cast<bool>(truncated),
+          "O_TRUNC open of the cross-worker peer failed");
+  const std::size_t truncate_worker =
+      last_set_size_worker.load(std::memory_order_acquire);
+  require(truncate_worker < runtime.worker_count() &&
+              truncate_worker != peer_owner,
+          "the O_TRUNC ran on the worker holding the peer's cached blocks");
+
+  // Restoring the pre-truncate geometry over different device content makes
+  // a surviving cached block visible as wrong bytes, not only as a hit.
+  peer_state.size = static_cast<std::int64_t>(kNamespaceBytes);
+  fill_device_region(kPeerDeviceBase, kNamespaceBytes, 3);
+  reset_device_read_observation();
+  std::vector<std::byte> retired(kNamespaceBytes);
+  auto peer_after = run(runtime, cross_core->read(kPeerInode, 0, retired));
+  require(peer_after && peer_after.value() == retired.size() &&
+              std::equal(retired.begin(), retired.end(),
+                         device.begin() + kPeerDeviceBase),
+          "a namespace mutation on another worker left a stale cached block");
+  require(device_reads() != 0,
+          "the retired peer blocks were still served from the cache");
+
+  reset_device_read_observation();
+  auto sibling_after = run(
+      runtime, cross_core->read(kSiblingInode, 0, warm));
+  require(sibling_after && warm == sibling_bytes && device_reads() == 0,
+          "retiring one inode dropped another inode's cached blocks");
+  namespace_fixture_active = false;
+}
+
+}  // namespace
+
 int main() {
   auto posix_mode = orchfs::async::parse_durability_mode("posix");
   auto strict_mode = orchfs::async::parse_durability_mode("strict");
@@ -1824,476 +2297,20 @@ int main() {
           "POSIX shutdown did not complete its device/PMEM fence");
   posix_core.reset();
 
-  constexpr std::size_t kCacheBlocks = 64;
-  const auto cached_core = [&](std::size_t blocks) {
-    auto result = orchfs::async::KfsCoroutineCore::create(
-        *runtime, orchfs::async::DurabilityMode::strict,
-        blocks * kBlockSize);
-    require(static_cast<bool>(result), "read-cache KFS core create failed");
-    return std::move(result).value();
-  };
-  const auto device_reads = [] {
-    return device_read_count.load(std::memory_order_acquire);
-  };
-
-  reset_ssd(file_size);
-  {
-    auto disabled_result = orchfs::async::KfsCoroutineCore::create(*runtime);
-    require(static_cast<bool>(disabled_result),
-            "cache-disabled KFS core create failed");
-    auto disabled_core = std::move(disabled_result).value();
-    std::vector<std::byte> disabled(kBlockSize);
-    reset_device_read_observation();
-    auto first = run(*runtime, disabled_core->read(kInode, 0, disabled));
-    require(first && first.value() == disabled.size() &&
-                std::equal(disabled.begin(), disabled.end(), device.begin()),
-            "cache-disabled read returned the wrong bytes");
-    const auto cold = device_reads();
-    require(cold != 0, "cache-disabled read did not reach the device");
-    auto second = run(*runtime, disabled_core->read(kInode, 0, disabled));
-    require(second && device_reads() == 2 * cold,
-            "cache-disabled core retained a block in DRAM");
-    require(disabled_core->attach_device_memory() &&
-                dma_registrations.load(std::memory_order_acquire) == 0,
-            "cache-disabled core registered a DMA region");
-  }
-
-  reset_ssd(4 * kBlockSize);
-  {
-    // The KFS opens its device seam after constructing the core, so the arena
-    // has to register on the deferred attach rather than only at construction.
-    // A host whose hugetlb pool cannot back the arena reports ENOTSUP and
-    // registers nothing, because the device only accepts pinned huge pages.
-    dma_registration_error.store(ENODEV, std::memory_order_release);
-    auto late_core = cached_core(kCacheBlocks);
-    require(dma_registrations.load(std::memory_order_acquire) == 0,
-            "read cache arena registered before the device seam opened");
-    dma_registration_error.store(0, std::memory_order_release);
-    auto attached = late_core->attach_device_memory();
-    const bool dma_capable = static_cast<bool>(attached);
-    require(dma_capable || attached.error().value() == ENOTSUP,
-            "read cache DMA attach failed for an unexpected reason");
-    const std::size_t expected_regions = dma_capable ? 1 : 0;
-    require(dma_registrations.load(std::memory_order_acquire) ==
-                expected_regions,
-            "deferred read cache DMA registration did not match the arena");
-    require(static_cast<bool>(late_core->attach_device_memory()) ==
-                dma_capable &&
-            dma_registrations.load(std::memory_order_acquire) ==
-                expected_regions,
-            "deferred read cache DMA registration ran twice");
-    require(late_core->detach_device_memory() &&
-                dma_registrations.load(std::memory_order_acquire) == 0,
-            "read cache DMA region survived its explicit detach");
-    require(late_core->detach_device_memory() &&
-                dma_registrations.load(std::memory_order_acquire) == 0,
-            "read cache DMA detach ran twice");
-    std::vector<std::byte> bytes(kBlockSize);
-    auto read = run(*runtime, late_core->read(kInode, 0, bytes));
-    require(read && read.value() == bytes.size() &&
-                std::equal(bytes.begin(), bytes.end(), device.begin()),
-            "read from a late-registered cache arena returned wrong bytes");
-  }
-
-  {
-    // A power-of-two set count rounds the budget down, so the capacity that
-    // was actually reserved is reported instead of silently discarded.
-    const std::size_t workers = runtime->worker_count();
-    auto exact_core = cached_core(kCacheBlocks);
-    require(exact_core->read_cache_bytes() == kCacheBlocks * kBlockSize,
-            "an exactly divisible read cache budget was not reserved whole");
-    const std::size_t awkward = 15 * workers;
-    auto trimmed_core = cached_core(awkward);
-    require(trimmed_core->read_cache_bytes() <= awkward * kBlockSize &&
-                4 * trimmed_core->read_cache_bytes() >=
-                    3 * awkward * kBlockSize,
-            "a non-power-of-two read cache budget lost most of the arena");
-    auto disabled_result = orchfs::async::KfsCoroutineCore::create(*runtime);
-    require(disabled_result && disabled_result.value()->read_cache_bytes() == 0,
-            "a disabled read cache reported a capacity");
-    auto oversized = orchfs::async::KfsCoroutineCore::create(
-        *runtime, orchfs::async::DurabilityMode::strict,
-        std::numeric_limits<std::size_t>::max() / 2);
-    require(!oversized,
-            "a read cache budget larger than the machine's RAM was accepted");
-  }
-
-  reset_ssd(3 * kBlockSize);
-  {
-    file_state.blocks[1] = virtual_block(1);
-    for (std::size_t index = 0; index < kBlockSize; ++index) {
-      pmem[kBlockSize + index] =
-          static_cast<std::byte>((index * 7 + 3) % 251);
-    }
-    std::vector<std::byte> expected(3 * kBlockSize);
-    std::copy_n(device.begin(), expected.size(), expected.begin());
-    std::copy_n(pmem.begin() + kBlockSize, kBlockSize,
-                expected.begin() + kBlockSize);
-
-    auto mixed_core = cached_core(kCacheBlocks);
-    std::vector<std::byte> mixed(3 * kBlockSize);
-    reset_device_read_observation();
-    auto cold = run(*runtime, mixed_core->read(kInode, 0, mixed));
-    require(cold && cold.value() == mixed.size() && mixed == expected,
-            "cold read across the PMEM/SSD boundary returned wrong bytes");
-    require(device_reads() != 0,
-            "cold read across the PMEM/SSD boundary skipped the device");
-    reset_device_read_observation();
-    std::fill(mixed.begin(), mixed.end(), std::byte{});
-    auto warm = run(*runtime, mixed_core->read(kInode, 0, mixed));
-    require(warm && warm.value() == mixed.size() && mixed == expected,
-            "warm read across the PMEM/SSD boundary returned wrong bytes");
-    require(device_reads() == 0,
-            "warm read across the PMEM/SSD boundary reissued device I/O");
-
-    std::vector<std::byte> unaligned(100);
-    auto unaligned_read = run(*runtime, mixed_core->read(kInode, 5, unaligned));
-    require(unaligned_read && unaligned_read.value() == unaligned.size() &&
-                std::equal(unaligned.begin(), unaligned.end(),
-                           expected.begin() + 5),
-            "unaligned cached read returned the wrong bytes");
-    std::vector<std::byte> spanning(kBlockSize);
-    auto spanning_read = run(
-        *runtime, mixed_core->read(kInode, kBlockSize - 16, spanning));
-    require(spanning_read && spanning_read.value() == spanning.size() &&
-                std::equal(spanning.begin(), spanning.end(),
-                           expected.begin() + kBlockSize - 16),
-            "cached read spanning a tier boundary returned the wrong bytes");
-    std::vector<std::byte> tail(100);
-    auto short_read = run(
-        *runtime, mixed_core->read(kInode, 3 * kBlockSize - 10, tail));
-    require(short_read && short_read.value() == 10 &&
-                std::equal(tail.begin(), tail.begin() + 10,
-                           expected.end() - 10),
-            "cached read at EOF did not report a short read");
-    auto empty_read = run(*runtime, mixed_core->read(kInode, 3 * kBlockSize,
-                                                     tail));
-    require(empty_read && empty_read.value() == 0,
-            "cached read past EOF returned data");
-    require(device_reads() == 0,
-            "cached partial reads reissued device I/O");
-  }
-
-  reset_ssd(4 * kBlockSize);
-  {
-    auto overwrite_core = cached_core(kCacheBlocks);
-    std::vector<std::byte> warm(4 * kBlockSize);
-    auto warm_read = run(*runtime, overwrite_core->read(kInode, 0, warm));
-    require(warm_read && warm_read.value() == warm.size(),
-            "full-block overwrite fixture read failed");
-    std::vector<std::byte> replacement(kBlockSize, std::byte{0x5c});
-    auto written = run(
-        *runtime, overwrite_core->write(kInode, kBlockSize, replacement,
-                                        false));
-    require(written && written.value().bytes == replacement.size(),
-            "full-block overwrite failed");
-    reset_device_read_observation();
-    std::vector<std::byte> after(kBlockSize);
-    auto after_read = run(
-        *runtime, overwrite_core->read(kInode, kBlockSize, after));
-    require(after_read && after == replacement,
-            "full-block overwrite left a stale cached block");
-    require(device_reads() == 0,
-            "full-block overwrite dropped its cached block instead of "
-            "refreshing it");
-  }
-
-  reset_ssd(4 * kBlockSize);
-  {
-    auto partial_core = cached_core(kCacheBlocks);
-    std::vector<std::byte> expected(4 * kBlockSize);
-    auto warm_read = run(*runtime, partial_core->read(kInode, 0, expected));
-    require(warm_read && warm_read.value() == expected.size(),
-            "partial write fixture read failed");
-    std::vector<std::byte> patch(100, std::byte{0x2d});
-    auto written = run(*runtime, partial_core->write(kInode, 5, patch, false));
-    require(written && written.value().bytes == patch.size(),
-            "partial STRATA write failed");
-    std::copy(patch.begin(), patch.end(), expected.begin() + 5);
-    reset_device_read_observation();
-    std::vector<std::byte> after(4 * kBlockSize);
-    auto after_read = run(*runtime, partial_core->read(kInode, 0, after));
-    require(after_read && after == expected,
-            "partial write left a stale cached block");
-    require(device_reads() != 0,
-            "partial write did not invalidate its cached block");
-  }
-
-  reset_ssd(4 * kBlockSize);
-  {
-    auto merge_core = cached_core(kCacheBlocks);
-    for (std::size_t segment = 0; segment < 12; ++segment) {
-      std::array<std::byte, 1> byte{static_cast<std::byte>(0x70 + segment)};
-      auto segment_write = run(
-          *runtime, merge_core->write(kInode, 1, byte, false));
-      require(static_cast<bool>(segment_write),
-              "cached STRATA saturation setup write failed");
-    }
-    std::int16_t segment_count{};
-    std::memcpy(&segment_count,
-                pmem.data() + file_state.blocks[0].metadata[0],
-                sizeof(segment_count));
-    require(segment_count == 12,
-            "cached STRATA saturation setup did not fill the segment table");
-    std::vector<std::byte> expected(4 * kBlockSize);
-    auto warm_read = run(*runtime, merge_core->read(kInode, 0, expected));
-    require(warm_read && warm_read.value() == expected.size(),
-            "MergePage fixture read failed");
-    std::vector<std::byte> source(kBlockSize + 1, std::byte{0x7e});
-    auto written = run(*runtime, merge_core->write(kInode, 1, source, false));
-    require(written && written.value().bytes == source.size(),
-            "MergePage write failed");
-    std::memcpy(&segment_count,
-                pmem.data() + file_state.blocks[0].metadata[0],
-                sizeof(segment_count));
-    require(segment_count == 1,
-            "cached MergePage did not reset the saturated segment table");
-    std::copy(source.begin(), source.end(), expected.begin() + 1);
-    std::vector<std::byte> after(4 * kBlockSize);
-    auto after_read = run(*runtime, merge_core->read(kInode, 0, after));
-    require(after_read && after == expected,
-            "MergePage left a stale cached block");
-  }
-
-  reset_ssd(4 * kBlockSize);
-  {
-    // A large unaligned overwrite leaves the mapping uncertain, which is the
-    // retirement an unlink, a rename replacement, and an orphan release also
-    // take; blocks outside the written range must not survive it.
-    auto retire_core = cached_core(kCacheBlocks);
-    std::vector<std::byte> warm(4 * kBlockSize);
-    auto warm_read = run(*runtime, retire_core->read(kInode, 0, warm));
-    require(warm_read && warm_read.value() == warm.size(),
-            "retirement fixture read failed");
-    std::vector<std::byte> source(2 * kBlockSize, std::byte{0x11});
-    auto written = run(*runtime, retire_core->write(kInode, 1, source, false));
-    require(written && written.value().bytes == source.size(),
-            "retirement fixture write failed");
-    reset_device_read_observation();
-    std::vector<std::byte> untouched(kBlockSize);
-    auto untouched_read = run(
-        *runtime, retire_core->read(kInode, 3 * kBlockSize, untouched));
-    require(untouched_read && untouched_read.value() == untouched.size() &&
-                std::equal(untouched.begin(), untouched.end(),
-                           device.begin() + 3 * kBlockSize),
-            "retired block did not refill from the device");
-    require(device_reads() != 0,
-            "an uncertain mapping kept cached blocks outside the write");
-  }
-
-  reset_ssd(4 * kBlockSize);
-  {
-    auto truncate_core = cached_core(kCacheBlocks);
-    std::vector<std::byte> warm(4 * kBlockSize);
-    auto warm_read = run(*runtime, truncate_core->read(kInode, 0, warm));
-    require(warm_read && warm_read.value() == warm.size(),
-            "truncate fixture read failed");
-    auto shrunk = run(*runtime, truncate_core->truncate(kInode, kBlockSize));
-    require(static_cast<bool>(shrunk), "truncate shrink failed");
-    auto regrown = run(
-        *runtime, truncate_core->truncate(kInode, 4 * kBlockSize));
-    require(static_cast<bool>(regrown), "truncate grow failed");
-    std::vector<std::byte> regrown_bytes(3 * kBlockSize);
-    auto regrown_read = run(
-        *runtime, truncate_core->read(kInode, kBlockSize, regrown_bytes));
-    require(regrown_read && regrown_read.value() == regrown_bytes.size() &&
-                std::all_of(regrown_bytes.begin(), regrown_bytes.end(),
-                            [](std::byte value) {
-                              return value == std::byte{};
-                            }),
-            "truncate grow served bytes from before the shrink");
-    reset_device_read_observation();
-    std::vector<std::byte> head(kBlockSize);
-    auto head_read = run(*runtime, truncate_core->read(kInode, 0, head));
-    require(head_read && std::equal(head.begin(), head.end(), device.begin()),
-            "truncated file refilled block zero with the wrong bytes");
-    require(device_reads() != 0,
-            "truncate kept the cached blocks of its inode");
-  }
-
-  reset_ssd(kBlockSize);
-  {
-    auto migrate_core = cached_core(kCacheBlocks);
-    std::vector<std::byte> before(kBlockSize);
-    auto before_read = run(*runtime, migrate_core->read(kInode, 0, before));
-    require(before_read &&
-                std::equal(before.begin(), before.end(), device.begin()),
-            "migration fixture read failed");
-    file_state.blocks[0] = virtual_block(0);
-    for (std::size_t index = 0; index < kBlockSize; ++index) {
-      pmem[index] = static_cast<std::byte>((index * 13 + 91) % 241);
-    }
-    migration_candidate.store(true, std::memory_order_release);
-    auto migrated = run(*runtime, migrate_core->migrate(1));
-    require(static_cast<bool>(migrated), "cached migration failed");
-    require(file_state.blocks[0].type == ORCHFS_CORE_SSD_BLOCK &&
-                file_state.blocks[0].ssd_offset ==
-                    static_cast<std::int64_t>(2 * kBlockSize),
-            "cached migration did not remap the block");
-    std::vector<std::byte> after(kBlockSize);
-    auto after_read = run(*runtime, migrate_core->read(kInode, 0, after));
-    require(after_read &&
-                std::equal(after.begin(), after.end(), pmem.begin()),
-            "migration left a stale cached block");
-  }
-
-  reset_ssd(8 * kBlockSize);
-  {
-    // Four slots per worker against an eight-block working set.
-    auto evict_core = cached_core(8);
-    std::vector<std::byte> block_bytes(kBlockSize);
-    reset_device_read_observation();
-    for (std::size_t block = 0; block < 4; ++block) {
-      auto read = run(
-          *runtime, evict_core->read(kInode, block * kBlockSize, block_bytes));
-      require(read && std::equal(block_bytes.begin(), block_bytes.end(),
-                                 device.begin() + block * kBlockSize),
-              "eviction fixture read returned the wrong bytes");
-    }
-    const auto cold = device_reads();
-    require(cold == 4, "eviction fixture did not issue one read per block");
-    auto resident = run(*runtime, evict_core->read(kInode, 0, block_bytes));
-    require(resident && device_reads() == cold,
-            "a resident block was refetched from the device");
-    for (std::size_t block = 4; block < 8; ++block) {
-      auto read = run(
-          *runtime, evict_core->read(kInode, block * kBlockSize, block_bytes));
-      require(static_cast<bool>(read), "eviction fixture refill read failed");
-    }
-    const auto filled = device_reads();
-    auto evicted = run(*runtime, evict_core->read(kInode, 0, block_bytes));
-    require(evicted && device_reads() == filled + 1 &&
-                std::equal(block_bytes.begin(), block_bytes.end(),
-                           device.begin()),
-            "a working set larger than the capacity did not evict");
-  }
-
-  reset_ssd(4 * kBlockSize);
-  {
-    // A commit that fails after the device writes landed leaves content the
-    // cache no longer mirrors, so the failing write has to retire it too.
-    auto failed_core = cached_core(kCacheBlocks);
-    std::vector<std::byte> warm(4 * kBlockSize);
-    auto warm_read = run(*runtime, failed_core->read(kInode, 0, warm));
-    require(warm_read && warm_read.value() == warm.size(),
-            "failed write fixture read failed");
-    std::vector<std::byte> source(2 * kBlockSize, std::byte{0x11});
-    transaction_commit_error.store(EIO, std::memory_order_release);
-    auto written = run(*runtime, failed_core->write(kInode, 1, source, false));
-    require(!written && written.error().value() == EIO,
-            "failed write fixture did not report its commit failure");
-    transaction_commit_error.store(0, std::memory_order_release);
-    std::vector<std::byte> after(kBlockSize);
-    auto after_read = run(
-        *runtime, failed_core->read(kInode, kBlockSize, after));
-    require(after_read && after_read.value() == after.size() &&
-                std::equal(after.begin(), after.end(),
-                           device.begin() + kBlockSize),
-            "a failed write left a cached block the device no longer holds");
-  }
-
-  reset_ssd(8 * kBlockSize);
-  {
-    // Five concurrent fills against a four-way single set: the fifth finds no
-    // free way and must not take a buffer another fill still writes into.
-    constexpr std::size_t kConcurrent = 5;
-    auto contention_core = cached_core(8);
-    std::array<std::vector<std::byte>, kConcurrent> buffers;
-    std::vector<orchfs::async::JoinHandle<
-        orchfs::async::Result<std::size_t>>> handles;
-    device_read_deferred.store(true, std::memory_order_release);
-    for (std::size_t block = 0; block < kConcurrent; ++block) {
-      buffers[block].assign(kBlockSize, std::byte{});
-      auto issued = runtime->submit(
-          contention_core->read(kInode, block * kBlockSize, buffers[block]));
-      require(static_cast<bool>(issued),
-              "concurrent fill fixture read was not submitted");
-      handles.push_back(std::move(issued).value());
-    }
-    await_deferred_reads(kConcurrent);
-    complete_deferred_reads();
-    for (std::size_t block = 0; block < kConcurrent; ++block) {
-      auto joined = std::move(handles[block]).join();
-      require(joined && joined.value() &&
-                  joined.value().value() == kBlockSize &&
-                  std::equal(buffers[block].begin(), buffers[block].end(),
-                             device.begin() + block * kBlockSize),
-              "concurrent fills shared one cache slot");
-    }
-  }
-
-  reset_namespace_fixture(2);
-  {
-    // The shared epoch only matters when the worker that retires an inode is
-    // not the worker whose shard holds its blocks. A namespace operation runs
-    // under the parent's locks, so it reaches a file the acting lane owns no
-    // shard entry for.
-    constexpr std::size_t kNamespaceBlocks = 2;
-    constexpr std::size_t kNamespaceBytes = kNamespaceBlocks * kBlockSize;
-    const std::size_t root_owner = runtime->owner_for(kInode);
-    const std::size_t peer_owner = runtime->owner_for(kPeerInode);
-    require(peer_owner != root_owner,
-            "the namespace fixture placed the peer on the root's worker");
-    require(runtime->owner_for(kSiblingInode) == root_owner,
-            "the namespace fixture placed the sibling off the root's worker");
-
-    auto cross_core = cached_core(kCacheBlocks);
-    std::vector<std::byte> peer_bytes(kNamespaceBytes);
-    std::vector<std::byte> sibling_bytes(kNamespaceBytes);
-    auto peer_cold = run(*runtime, cross_core->read(kPeerInode, 0, peer_bytes));
-    require(peer_cold && peer_cold.value() == peer_bytes.size() &&
-                std::equal(peer_bytes.begin(), peer_bytes.end(),
-                           device.begin() + kPeerDeviceBase),
-            "cross-worker fixture peer read returned the wrong bytes");
-    auto sibling_cold = run(
-        *runtime, cross_core->read(kSiblingInode, 0, sibling_bytes));
-    require(sibling_cold && sibling_cold.value() == sibling_bytes.size() &&
-                std::equal(sibling_bytes.begin(), sibling_bytes.end(),
-                           device.begin() + kSiblingDeviceBase),
-            "cross-worker fixture sibling read returned the wrong bytes");
-
-    std::vector<std::byte> warm(kNamespaceBytes);
-    reset_device_read_observation();
-    auto peer_warm = run(*runtime, cross_core->read(kPeerInode, 0, warm));
-    require(peer_warm && warm == peer_bytes && device_reads() == 0,
-            "cross-worker fixture peer blocks were not cached");
-    auto sibling_warm = run(*runtime, cross_core->read(kSiblingInode, 0, warm));
-    require(sibling_warm && warm == sibling_bytes && device_reads() == 0,
-            "cross-worker fixture sibling blocks were not cached");
-
-    last_set_size_worker.store(std::numeric_limits<std::size_t>::max(),
-                               std::memory_order_release);
-    auto truncated = run(
-        *runtime, cross_core->open("/peer", O_RDWR | O_TRUNC, 0));
-    require(static_cast<bool>(truncated),
-            "O_TRUNC open of the cross-worker peer failed");
-    const std::size_t truncate_worker =
-        last_set_size_worker.load(std::memory_order_acquire);
-    require(truncate_worker < runtime->worker_count() &&
-                truncate_worker != peer_owner,
-            "the O_TRUNC ran on the worker holding the peer's cached blocks");
-
-    // Restoring the pre-truncate geometry over different device content makes
-    // a surviving cached block visible as wrong bytes, not only as a hit.
-    peer_state.size = static_cast<std::int64_t>(kNamespaceBytes);
-    fill_device_region(kPeerDeviceBase, kNamespaceBytes, 3);
-    reset_device_read_observation();
-    std::vector<std::byte> retired(kNamespaceBytes);
-    auto peer_after = run(*runtime, cross_core->read(kPeerInode, 0, retired));
-    require(peer_after && peer_after.value() == retired.size() &&
-                std::equal(retired.begin(), retired.end(),
-                           device.begin() + kPeerDeviceBase),
-            "a namespace mutation on another worker left a stale cached block");
-    require(device_reads() != 0,
-            "the retired peer blocks were still served from the cache");
-
-    reset_device_read_observation();
-    auto sibling_after = run(
-        *runtime, cross_core->read(kSiblingInode, 0, warm));
-    require(sibling_after && warm == sibling_bytes && device_reads() == 0,
-            "retiring one inode dropped another inode's cached blocks");
-  }
-  namespace_fixture_active = false;
+  test_cache_disabled_read_path(*runtime);
+  test_read_cache_deferred_dma(*runtime);
+  test_read_cache_reported_capacity(*runtime);
+  test_cached_mixed_tier_reads(*runtime);
+  test_cached_full_block_overwrite(*runtime);
+  test_cached_partial_write(*runtime);
+  test_cached_merge_page(*runtime);
+  test_cached_uncertain_mapping_retirement(*runtime);
+  test_cached_truncate(*runtime);
+  test_cached_migration(*runtime);
+  test_read_cache_eviction(*runtime);
+  test_cached_failed_commit(*runtime);
+  test_read_cache_concurrent_fills(*runtime);
+  test_cross_worker_retirement(*runtime);
 
   require(dma_registrations.load(std::memory_order_acquire) == 0,
           "read cache arenas were not unregistered on teardown");

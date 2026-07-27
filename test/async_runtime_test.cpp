@@ -442,37 +442,20 @@ Task<Result<void>> discard_release_awaiter(RangeArbiter& arbiter) {
     co_return Result<void>::success();
 }
 
-struct RuntimePollProbe {
-    Runtime* runtime{};
-    std::size_t worker{};
-    std::atomic<unsigned> calls{0};
-    std::atomic<bool> busy{true};
-    std::atomic<bool> wrong_worker{false};
-
-    static Runtime::PollState poll(void* context) noexcept {
-        auto& probe = *static_cast<RuntimePollProbe*>(context);
-        if (Runtime::current() != probe.runtime ||
-            Runtime::current_worker() != probe.worker) {
-            probe.wrong_worker.store(true, std::memory_order_release);
-        }
-        const unsigned call =
-            probe.calls.fetch_add(1, std::memory_order_acq_rel) + 1;
-        if (call == 1) {
-            return Runtime::PollState::progress;
-        }
-        return probe.busy.load(std::memory_order_acquire)
-                   ? Runtime::PollState::busy
-                   : Runtime::PollState::idle;
-    }
-};
-
+// One poller covering the runtime-facing cases: a plain driver, a park guard
+// that may veto, and a cross-worker handoff. Every behavior beyond counting
+// polls is off at its default, so a case enables only the fields it needs.
 struct ParkGuardProbe {
     Runtime* runtime{};
     std::size_t worker{};
+    // Handoff target, used only while handoff_requested is set.
+    std::size_t partner{};
     std::atomic<unsigned> polls{0};
     std::atomic<unsigned> arms{0};
     std::atomic<unsigned> disarms{0};
+    std::atomic<bool> busy{false};
     std::atomic<bool> veto{false};
+    std::atomic<bool> handoff_requested{false};
     std::atomic<bool> wrong_worker{false};
     std::atomic<bool> thread_captured{false};
     pthread_t thread{};
@@ -492,7 +475,15 @@ struct ParkGuardProbe {
             probe.thread_captured.store(true, std::memory_order_release);
         }
         probe.polls.fetch_add(1, std::memory_order_acq_rel);
-        return Runtime::PollState::idle;
+        // Stands in for a device submission handed to a qpair that another
+        // worker owns: the work is published here and the owner is notified.
+        if (probe.handoff_requested.exchange(false, std::memory_order_acq_rel)) {
+            (void)probe.runtime->notify(probe.partner);
+            return Runtime::PollState::progress;
+        }
+        return probe.busy.load(std::memory_order_acquire)
+                   ? Runtime::PollState::busy
+                   : Runtime::PollState::idle;
     }
 
     static Runtime::PollState park(void* context,
@@ -561,40 +552,6 @@ void test_park_guard() {
     check(static_cast<bool>(runtime->join()), "park guard runtime join");
 }
 
-struct WakeSourceProbe {
-    Runtime* runtime{};
-    std::size_t partner{};
-    std::atomic<unsigned> polls{0};
-    std::atomic<unsigned> arms{0};
-    std::atomic<bool> handoff_requested{false};
-
-    static Runtime::PollState poll_target(void* context) noexcept {
-        auto& probe = *static_cast<WakeSourceProbe*>(context);
-        probe.polls.fetch_add(1, std::memory_order_acq_rel);
-        return Runtime::PollState::idle;
-    }
-
-    // Stands in for a device submission handed to a qpair that another worker
-    // owns: the work is published on this worker and the owner is notified.
-    static Runtime::PollState poll_submitter(void* context) noexcept {
-        auto& probe = *static_cast<WakeSourceProbe*>(context);
-        if (probe.handoff_requested.exchange(false, std::memory_order_acq_rel)) {
-            (void)probe.runtime->notify(probe.partner);
-            return Runtime::PollState::progress;
-        }
-        return Runtime::PollState::idle;
-    }
-
-    static Runtime::PollState park(void* context,
-                                   Runtime::ParkAction action) noexcept {
-        auto& probe = *static_cast<WakeSourceProbe*>(context);
-        if (action == Runtime::ParkAction::arm) {
-            probe.arms.fetch_add(1, std::memory_order_acq_rel);
-        }
-        return Runtime::PollState::idle;
-    }
-};
-
 // Waits without sleeping so the measurement reflects the wakeup itself rather
 // than a polling interval. Returns the elapsed time even on timeout.
 template <typename Predicate>
@@ -611,7 +568,7 @@ template <typename Predicate>
 
 // Catches the worker on the way into a fresh park so the measurement that
 // follows has the whole park timeout left to run against.
-void wait_for_fresh_park(WakeSourceProbe& probe, std::string_view message) {
+void wait_for_fresh_park(ParkGuardProbe& probe, std::string_view message) {
     const unsigned arms_before = probe.arms.load(std::memory_order_acquire);
     wait_until(
         [&] { return probe.arms.load(std::memory_order_acquire) > arms_before; },
@@ -636,14 +593,15 @@ void test_wake_source() {
     const int doorbell = ::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
     check(doorbell >= 0, "wake source eventfd create");
 
-    WakeSourceProbe target{.runtime = runtime.get()};
-    WakeSourceProbe submitter{.runtime = runtime.get(), .partner = 1};
+    ParkGuardProbe target{.runtime = runtime.get(), .worker = 1};
+    ParkGuardProbe submitter{
+        .runtime = runtime.get(), .worker = 0, .partner = 1};
     auto target_registered = runtime->register_poller(
-        1, WakeSourceProbe::poll_target, &target, WakeSourceProbe::park);
+        1, ParkGuardProbe::poll, &target, ParkGuardProbe::park);
     check(static_cast<bool>(target_registered), "wake source poller register");
     auto target_registration = std::move(target_registered).value();
     auto submitter_registered = runtime->register_poller(
-        0, WakeSourceProbe::poll_submitter, &submitter, WakeSourceProbe::park);
+        0, ParkGuardProbe::poll, &submitter, ParkGuardProbe::park);
     check(static_cast<bool>(submitter_registered),
           "wake source submitter register");
     auto submitter_registration = std::move(submitter_registered).value();
@@ -1176,22 +1134,23 @@ int main() {
         check(static_cast<bool>(cpu), "worker CPU lookup");
     }
 
-    RuntimePollProbe poll_probe{
+    ParkGuardProbe poll_probe{
         .runtime = runtime.get(),
         .worker = runtime->owner_for(0xfeedU),
+        .busy = true,
     };
     auto registered = runtime->register_poller(
-        poll_probe.worker, RuntimePollProbe::poll, &poll_probe);
+        poll_probe.worker, ParkGuardProbe::poll, &poll_probe);
     check(static_cast<bool>(registered), "worker poller registration");
     auto poll_registration = std::move(registered).value();
-    wait_until([&] { return poll_probe.calls.load() >= 32; },
+    wait_until([&] { return poll_probe.polls.load() >= 32; },
                "worker poller did not run");
     check(!poll_probe.wrong_worker.load(), "poller ran on wrong worker");
     poll_probe.busy.store(false, std::memory_order_release);
     poll_registration.reset();
-    const unsigned calls_after_reset = poll_probe.calls.load();
+    const unsigned calls_after_reset = poll_probe.polls.load();
     std::this_thread::sleep_for(20ms);
-    check(poll_probe.calls.load() == calls_after_reset,
+    check(poll_probe.polls.load() == calls_after_reset,
           "retired poller was called again");
 
     auto duplicate = Runtime::create();
