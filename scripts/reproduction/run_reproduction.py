@@ -918,6 +918,7 @@ def write_manifest(args: argparse.Namespace, output: pathlib.Path,
         "async_write_durability": args.async_durability,
         "kfs_workers_override": str(args.kfs_workers),
         "implicit_offset_override": int(args.implicit_offset),
+        "force_trace_override": int(args.force_trace),
         "initial_driver": (pathlib.Path(
             f"/sys/bus/pci/devices/{args.bdf}/driver").resolve().name
             if pathlib.Path(f"/sys/bus/pci/devices/{args.bdf}/driver").exists()
@@ -1008,6 +1009,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--async-durability",
                         choices=("auto", "completion", "fua", "flush"),
                         default="auto")
+    parser.add_argument(
+        "--force-trace", action="store_true",
+        help=("record the source-level trace for every selected case, not "
+              "only for cases that request it"))
     parser.add_argument("--trace-sample-every", type=int, default=1)
     parser.add_argument("--case-timeout", type=float, default=900)
     parser.add_argument("--prefill-bytes", type=int)
@@ -1058,6 +1063,8 @@ def main() -> int:
                 "exclude: " + ", ".join(unsupported))
         cases = [dataclasses.replace(
             case, access="sequential", implicit_offset=True) for case in cases]
+    if args.force_trace:
+        cases = [dataclasses.replace(case, trace=True) for case in cases]
     if args.list_cases:
         for case in cases:
             print(f"fig{case.figure}/{case.name}")

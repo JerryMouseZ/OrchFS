@@ -6,7 +6,7 @@ repo_root=$(cd -- "${script_dir}/../.." && pwd)
 build_dir=${ORCHFS_LAYERED_BENCHMARK_BUILD_DIR:-${repo_root}/build-kfs}
 spdk_perf=${ORCHFS_SPDK_PERF_BIN:-/opt/orchfs/spdk/build/bin/spdk_nvme_perf}
 runs=${ORCHFS_LAYERED_BENCHMARK_RUNS:-5}
-block_size=65536
+block_size=${ORCHFS_LAYERED_BENCHMARK_BLOCK_SIZE:-65536}
 coroutines=${ORCHFS_ASYNC_BENCHMARK_COROUTINES:-64}
 operations=${ORCHFS_LAYERED_BENCHMARK_OPERATIONS:-16384}
 server_cpus=${ORCHFS_ASYNC_BENCHMARK_SERVER_CPUS:-1,3,5,7}
@@ -33,6 +33,10 @@ die() {
   die 'ORCHFS_ASYNC_BENCHMARK_COROUTINES must be a positive integer'
 [[ ${operations} =~ ^[0-9]+$ && ${operations} -gt 0 ]] ||
   die 'ORCHFS_LAYERED_BENCHMARK_OPERATIONS must be a positive integer'
+[[ ${block_size} =~ ^[0-9]+$ ]] &&
+  ((block_size >= 4096 && block_size <= 1048576 &&
+    (block_size & (block_size - 1)) == 0)) ||
+  die 'ORCHFS_LAYERED_BENCHMARK_BLOCK_SIZE must be a power of two between 4096 and 1048576 bytes'
 [[ -x ${spdk_perf} ]] || die "SPDK perf binary is missing: ${spdk_perf}"
 cache_file=${build_dir}/CMakeCache.txt
 [[ -f ${cache_file} ]] || die "CMake cache is missing: ${cache_file}"
@@ -173,6 +177,7 @@ common_server_env=(
   "ORCHFS_SPDK_SHM_ID=${ORCHFS_SPDK_SHM_ID:--1}"
   "ORCHFS_ASYNC_BENCHMARK_COROUTINES=${coroutines}"
   "ORCHFS_LAYERED_BENCHMARK_OPERATIONS=${operations}"
+  "ORCHFS_LAYERED_BENCHMARK_BLOCK_SIZE=${block_size}"
   "ORCHFS_LAYERED_BENCHMARK_DEVICE_OFFSET=${device_offset}"
 )
 
@@ -209,6 +214,7 @@ for run in 1 2 3 4 5; do
     "ORCHFS_ASYNC_BENCHMARK_CLIENT_CPUS=${client_cpus}" \
     "ORCHFS_ASYNC_BENCHMARK_COROUTINES=${coroutines}" \
     "ORCHFS_ASYNC_BENCHMARK_OPERATIONS=${client_operations}" \
+    "ORCHFS_LAYERED_BENCHMARK_BLOCK_SIZE=${block_size}" \
     "ORCHFS_ASYNC_BENCHMARK_SPIN=${ORCHFS_ASYNC_BENCHMARK_SPIN:-256}" \
     "ORCHFS_ASYNC_BENCHMARK_PHASE=both" \
     taskset -c "${client_cpus}" "${build_dir}/async_client_server_test" \

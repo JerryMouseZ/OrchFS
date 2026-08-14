@@ -31,7 +31,9 @@
 
 namespace {
 
-constexpr std::size_t kBlockSize = 64U * 1024U;
+constexpr std::size_t kDefaultBlockSize = 64U * 1024U;
+constexpr std::size_t kMinBlockSize = 4U * 1024U;
+constexpr std::size_t kMaxBlockSize = 1024U * 1024U;
 constexpr std::size_t kStreamCount = 4;
 constexpr std::size_t kDefaultCoroutineCount = 64;
 constexpr std::size_t kDefaultOperationCount = 4U * 4096U;
@@ -42,6 +44,7 @@ using Latency = std::chrono::nanoseconds;
 struct BenchmarkConfig {
   std::size_t coroutine_count{kDefaultCoroutineCount};
   std::size_t operation_count{kDefaultOperationCount};
+  std::size_t block_size{kDefaultBlockSize};
   std::uint64_t device_offset{};
 };
 
@@ -94,6 +97,11 @@ int load_config(orchfs::async::Runtime& runtime, BenchmarkConfig& config) {
         config.operation_count);
   }
   if (error == 0) {
+    error = parse_integer("ORCHFS_LAYERED_BENCHMARK_BLOCK_SIZE",
+                          kDefaultBlockSize, kMinBlockSize, kMaxBlockSize,
+                          config.block_size);
+  }
+  if (error == 0) {
     error = parse_integer(
         "ORCHFS_LAYERED_BENCHMARK_DEVICE_OFFSET", std::uint64_t{0},
         std::uint64_t{0}, std::numeric_limits<std::uint64_t>::max(),
@@ -101,6 +109,13 @@ int load_config(orchfs::async::Runtime& runtime, BenchmarkConfig& config) {
   }
   if (error != 0) {
     return error;
+  }
+  if ((config.block_size & (config.block_size - 1U)) != 0) {
+    std::fprintf(stderr,
+                 "ORCHFS_LAYERED_BENCHMARK_BLOCK_SIZE must be a power of two "
+                 "between %zu and %zu bytes\n",
+                 kMinBlockSize, kMaxBlockSize);
+    return EINVAL;
   }
   if (runtime.worker_count() != kStreamCount ||
       config.coroutine_count < kStreamCount ||
@@ -113,21 +128,22 @@ int load_config(orchfs::async::Runtime& runtime, BenchmarkConfig& config) {
     return EINVAL;
   }
   if (config.operation_count >
-      std::numeric_limits<std::uint64_t>::max() / kBlockSize) {
+      std::numeric_limits<std::uint64_t>::max() / config.block_size) {
     return EOVERFLOW;
   }
   const std::uint64_t benchmark_bytes =
-      static_cast<std::uint64_t>(config.operation_count) * kBlockSize;
+      static_cast<std::uint64_t>(config.operation_count) * config.block_size;
   const std::uint64_t capacity = orchfs_spdk_device_capacity_bytes();
   if (config.device_offset < kFilesystemDeviceEnd ||
-      config.device_offset % kBlockSize != 0 || capacity == 0 ||
+      config.device_offset % config.block_size != 0 || capacity == 0 ||
       config.device_offset > capacity ||
       benchmark_bytes > capacity - config.device_offset) {
     std::fprintf(
         stderr,
-        "direct device range must be 64 KiB aligned, start at or above "
+        "direct device range must be block size aligned, start at or above "
         "the 1 TiB OrchFS format boundary, and fit in the namespace "
-        "(offset=%llu bytes=%llu capacity=%llu)\n",
+        "(block_size=%zu offset=%llu bytes=%llu capacity=%llu)\n",
+        config.block_size,
         static_cast<unsigned long long>(config.device_offset),
         static_cast<unsigned long long>(benchmark_bytes),
         static_cast<unsigned long long>(capacity));
@@ -218,7 +234,7 @@ orchfs::async::Result<BenchmarkSample> run_phase(
 }
 
 void print_sample(std::string_view layer, std::string_view phase,
-                  const BenchmarkSample& sample,
+                  const BenchmarkSample& sample, std::size_t block_size,
                   std::size_t coroutine_count,
                   const std::vector<std::vector<Latency>>& latencies) {
   std::vector<Latency> flattened;
@@ -245,13 +261,13 @@ void print_sample(std::string_view layer, std::string_view phase,
   const double seconds = sample.elapsed.count();
   const double mebibytes =
       static_cast<double>(sample.bytes) / (1024.0 * 1024.0);
-  const double operations = static_cast<double>(sample.bytes) / kBlockSize;
+  const double operations = static_cast<double>(sample.bytes) / block_size;
   std::printf(
       "orchfs_layered_benchmark layer=%.*s phase=%.*s block_size=%zu "
       "qd=%zu coroutines=%zu bytes=%llu seconds=%.6f MiB_per_s=%.2f "
       "IOPS=%.2f p99_us=%.2f latency_samples=%zu\n",
       static_cast<int>(layer.size()), layer.data(),
-      static_cast<int>(phase.size()), phase.data(), kBlockSize,
+      static_cast<int>(phase.size()), phase.data(), block_size,
       coroutine_count, coroutine_count,
       static_cast<unsigned long long>(sample.bytes), seconds,
       mebibytes / seconds, operations / seconds, p99_microseconds,
@@ -293,7 +309,7 @@ int benchmark_device(orchfs::async::Runtime& runtime,
   const std::size_t operations_per_coroutine =
       config.operation_count / config.coroutine_count;
   const std::uint64_t stride =
-      static_cast<std::uint64_t>(config.coroutine_count) * kBlockSize;
+      static_cast<std::uint64_t>(config.coroutine_count) * config.block_size;
 
   std::vector<std::vector<std::byte>> write_buffers;
   std::vector<std::vector<std::byte>> read_buffers;
@@ -308,8 +324,8 @@ int benchmark_device(orchfs::async::Runtime& runtime,
          ++coroutine) {
       const auto pattern = static_cast<std::byte>(
           static_cast<unsigned char>(coroutine % 251U + 1U));
-      write_buffers[coroutine].assign(kBlockSize, pattern);
-      read_buffers[coroutine].resize(kBlockSize);
+      write_buffers[coroutine].assign(config.block_size, pattern);
+      read_buffers[coroutine].resize(config.block_size);
       write_latencies[coroutine].reserve(operations_per_coroutine);
       read_latencies[coroutine].reserve(operations_per_coroutine);
     }
@@ -321,7 +337,8 @@ int benchmark_device(orchfs::async::Runtime& runtime,
       runtime, config.coroutine_count, [&](std::size_t coroutine) {
         return device_io_task(
             device, true, write_buffers[coroutine], 1,
-            config.device_offset + coroutine * kBlockSize, stride, nullptr);
+            config.device_offset + coroutine * config.block_size, stride,
+            nullptr);
       });
   if (!warm_write) {
     return error_number(warm_write.error());
@@ -335,7 +352,7 @@ int benchmark_device(orchfs::async::Runtime& runtime,
       runtime, config.coroutine_count, [&](std::size_t coroutine) {
         return device_io_task(
             device, true, write_buffers[coroutine], operations_per_coroutine,
-            config.device_offset + coroutine * kBlockSize, stride,
+            config.device_offset + coroutine * config.block_size, stride,
             &write_latencies[coroutine]);
       });
   if (!write) {
@@ -352,7 +369,8 @@ int benchmark_device(orchfs::async::Runtime& runtime,
       runtime, config.coroutine_count, [&](std::size_t coroutine) {
         return device_io_task(
             device, false, read_buffers[coroutine], 1,
-            config.device_offset + coroutine * kBlockSize, stride, nullptr);
+            config.device_offset + coroutine * config.block_size, stride,
+            nullptr);
       });
   if (!warm_read) {
     return error_number(warm_read.error());
@@ -361,7 +379,7 @@ int benchmark_device(orchfs::async::Runtime& runtime,
       runtime, config.coroutine_count, [&](std::size_t coroutine) {
         return device_io_task(
             device, false, read_buffers[coroutine], operations_per_coroutine,
-            config.device_offset + coroutine * kBlockSize, stride,
+            config.device_offset + coroutine * config.block_size, stride,
             &read_latencies[coroutine]);
       });
   if (!read) {
@@ -381,9 +399,9 @@ int benchmark_device(orchfs::async::Runtime& runtime,
   }
 
   print_sample("async_block_device_direct", "write+sync", write.value(),
-               config.coroutine_count, write_latencies);
+               config.block_size, config.coroutine_count, write_latencies);
   print_sample("async_block_device_direct", "read", read.value(),
-               config.coroutine_count, read_latencies);
+               config.block_size, config.coroutine_count, read_latencies);
   return 0;
 }
 
@@ -507,10 +525,10 @@ int benchmark_core(
   const std::size_t coroutines_per_stream =
       config.coroutine_count / kStreamCount;
   const std::uint64_t stride =
-      static_cast<std::uint64_t>(coroutines_per_stream) * kBlockSize;
+      static_cast<std::uint64_t>(coroutines_per_stream) * config.block_size;
   const std::uint64_t file_size =
       static_cast<std::uint64_t>(config.operation_count / kStreamCount) *
-      kBlockSize;
+      config.block_size;
 
   for (const auto& node : nodes) {
     auto truncated = run_one(runtime, core->truncate(node.inode, file_size));
@@ -533,8 +551,8 @@ int benchmark_core(
       const std::size_t stream = coroutine % kStreamCount;
       const auto pattern = static_cast<std::byte>(
           static_cast<unsigned char>(stream + 1U));
-      write_buffers[coroutine].assign(kBlockSize, pattern);
-      read_buffers[coroutine].resize(kBlockSize);
+      write_buffers[coroutine].assign(config.block_size, pattern);
+      read_buffers[coroutine].resize(config.block_size);
       write_latencies[coroutine].reserve(operations_per_coroutine);
       read_latencies[coroutine].reserve(operations_per_coroutine);
     }
@@ -549,7 +567,7 @@ int benchmark_core(
     const std::size_t lane = coroutine / kStreamCount;
     auto& buffer = write ? write_buffers[coroutine] : read_buffers[coroutine];
     return core_io_task(*core, nodes[stream].inode, write, buffer, operations,
-                        lane * kBlockSize, stride, latencies);
+                        lane * config.block_size, stride, latencies);
   };
 
   // Allocate every extent before the sample. The measured write is therefore
@@ -616,9 +634,9 @@ int benchmark_core(
   }
 
   print_sample("kfs_coroutine_core_direct", "write+sync", write.value(),
-               config.coroutine_count, write_latencies);
+               config.block_size, config.coroutine_count, write_latencies);
   print_sample("kfs_coroutine_core_direct", "read", read.value(),
-               config.coroutine_count, read_latencies);
+               config.block_size, config.coroutine_count, read_latencies);
   return files.cleanup();
 }
 

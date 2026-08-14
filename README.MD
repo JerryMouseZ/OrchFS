@@ -27,6 +27,13 @@ month = feb
 
 ![OrchFS request flow from the application process through shared-memory IPC and the KFS coroutine Runtime to PMEM or SPDK-backed NVMe, with completions returning through the CQ](docs/images/orchfs-async-request-flow.svg)
 
+The storage hierarchy and the lock, lease, atomic-publication, and RCU-style
+snapshot boundaries used by the current implementation are summarized below.
+“RCU-style” here means acquire/release publication of immutable
+`shared_ptr` snapshots; OrchFS does not use kernel RCU or `liburcu`.
+
+![OrchFS DRAM, PMEM, and NVMe hierarchy with the synchronization boundary used by each important request phase](docs/images/orchfs-tier-sync-architecture.svg)
+
 The current tree keeps the original `/Or` routing and the documented
 POSIX/`LD_PRELOAD` compatibility boundary, while the production request path
 behind that boundary is coroutine-native:

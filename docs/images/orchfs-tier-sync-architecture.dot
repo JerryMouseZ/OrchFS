@@ -1,0 +1,183 @@
+// 当前实现的存储分层与同步边界。重新生成：
+//   dot -Tsvg docs/images/orchfs-tier-sync-architecture.dot \
+//     -o docs/images/orchfs-tier-sync-architecture.svg
+//   dot -Gdpi=180 -Tpng docs/images/orchfs-tier-sync-architecture.dot \
+//     -o docs/images/orchfs-tier-sync-architecture.png
+digraph orchfs_tier_sync_architecture {
+  graph [
+    rankdir=TB,
+    compound=true,
+    newrank=true,
+    splines=ortho,
+    nodesep=0.34,
+    ranksep=0.48,
+    pad=0.18,
+    bgcolor="white",
+    fontname="Noto Sans CJK SC",
+    fontsize=20,
+    labelloc=t,
+    label="OrchFS 当前架构：DRAM / PMEM / NVMe 与并发同步",
+    dpi=72
+  ];
+
+  node [
+    shape=box,
+    style="rounded,filled",
+    color="#35546d",
+    fillcolor="white",
+    fontcolor="#102a43",
+    fontname="Noto Sans CJK SC",
+    fontsize=10,
+    margin="0.14,0.10",
+    penwidth=1.2
+  ];
+
+  edge [
+    color="#157a7c",
+    fontcolor="#116466",
+    fontname="Noto Sans CJK SC",
+    fontsize=9,
+    penwidth=1.8,
+    arrowsize=0.72
+  ];
+
+  subgraph cluster_dram {
+    label="DRAM：执行、通信、易失缓存与并发控制";
+    color="#5e9fd3";
+    fillcolor="#eaf4fc";
+    fontcolor="#214c70";
+    fontname="Noto Sans CJK SC Bold";
+    fontsize=13;
+    style="rounded,filled";
+    penwidth=1.5;
+    margin=16;
+
+    app [label="应用 / LD_PRELOAD POSIX\n或 Native async API"];
+    adapter [label="LibFS Adapter\nfd / DIR 表 · SessionEpoch · lease", fillcolor="#d8ecfb"];
+    shm [label="共享内存 SQ / CQ lanes\n描述符 + 数据槽", fillcolor="#e5f4f4"];
+    server [label="KFS Server + Runtime\nnamespace → worker 0\ninode I/O → stable owner", fillcolor="#d8ecfb"];
+    core [label="KfsCoroutineCore\n映射查询 · I/O plan · journal 编排", fillcolor="#cce6f8"];
+
+    sync_matrix [
+      shape=plain,
+      label=<
+        <TABLE BORDER="1" CELLBORDER="1" CELLSPACING="0" CELLPADDING="6" COLOR="#8a67c7" BGCOLOR="#f2edfb">
+          <TR><TD COLSPAN="2"><B>关键同步边界</B></TD></TR>
+          <TR>
+            <TD ALIGN="LEFT"><B>A · Adapter 生命周期</B><BR ALIGN="LEFT"/>短临界区 OwnerGate；Slot open→closing→closed<BR ALIGN="LEFT"/>inflight lease；锁不跨远端 I/O</TD>
+            <TD ALIGN="LEFT"><B>B · 跨进程 SQ/CQ</B><BR ALIGN="LEFT"/>原子 state / head / tail；release 发布→acquire 观察<BR ALIGN="LEFT"/>CQ slot lease 保证 payload 生命周期</TD>
+          </TR>
+          <TR>
+            <TD ALIGN="LEFT"><B>C · 命名空间 / inode</B><BR ALIGN="LEFT"/>NamespaceCoordinator RangeArbiter：parent、rename、<BR ALIGN="LEFT"/>topology、inode-state；256 分片索引各自 mutex</TD>
+            <TD ALIGN="LEFT"><B>D · 文件数据与游标</B><BR ALIGN="LEFT"/>每 inode 32 KiB RangePermit；Handle offset/lifecycle gate<BR ALIGN="LEFT"/>active_writes 协调 close 与 durable write</TD>
+          </TR>
+          <TR>
+            <TD COLSPAN="2" ALIGN="LEFT"><B>E · RCU 风格只读快照（非 liburcu）</B>：extent / handle / fd / DIR 表使用 atomic&lt;shared_ptr&lt;const Snapshot&gt;&gt;；读者 acquire 无锁，写者构造新不可变对象后 release publish。</TD>
+          </TR>
+        </TABLE>
+      >
+    ];
+    dram_cache [label="不可变 extent / dentry / inode 快照\nper-worker directory / read cache", fillcolor="#ffffff"];
+
+    app -> adapter [label="调用"];
+    adapter -> shm [label="SQ publish / CQ return"];
+    shm -> server [label="poll + dispatch"];
+    server -> core [label="协程请求"];
+    core -> dram_cache [label="查询 / 发布", dir=both];
+
+    sync_matrix -> adapter [style=dashed, color="#8a67c7", arrowhead=none];
+    sync_matrix -> shm [style=dashed, color="#8a67c7", arrowhead=none];
+    sync_matrix -> core [style=dashed, color="#8a67c7", arrowhead=none];
+    sync_matrix -> dram_cache [style=dashed, color="#8a67c7", arrowhead=none];
+
+    { rank=same; app; adapter; shm; server; core; }
+    { rank=same; sync_matrix; dram_cache; }
+  }
+
+  subgraph cluster_pmem {
+    label="PMEM / DAX：持久小粒度层";
+    color="#d09a3a";
+    fillcolor="#fff6df";
+    fontcolor="#79520d";
+    fontname="Noto Sans CJK SC Bold";
+    fontsize=13;
+    style="rounded,filled";
+    penwidth=1.5;
+    margin=16;
+
+    pmem_meta [label="inode · 目录 · 统一映射索引\nallocator bitmap · checkpoint"];
+    pmem_data [label="Virtual block payload\nSTRATA 的 4 KiB overlay page\n+ buffer metadata"];
+    journal [label="WAL / journal frame + commit\n映射变化才进入事务", fillcolor="#fff0c4"];
+    pmem_persist [
+      label="持久化顺序\nPMEM 写入 / flush\n→ journal commit\n→ publish 新 DRAM snapshot",
+      color="#b06d20",
+      fillcolor="#ffe8b1"
+    ];
+
+    { rank=same; pmem_meta; pmem_data; journal; pmem_persist; }
+  }
+
+  subgraph cluster_nvme {
+    label="NVMe SSD：大块、高带宽容量层";
+    color="#4d9c69";
+    fillcolor="#eaf7ee";
+    fontcolor="#28623a";
+    fontname="Noto Sans CJK SC Bold";
+    fontsize=13;
+    style="rounded,filled";
+    penwidth=1.5;
+    margin=16;
+
+    block_device [label="AsyncBlockDevice\nbatch / bounce-or-direct DMA"];
+    spdk [label="Runtime worker-owned SPDK qpair\n提交线程与 poller owner 一致", fillcolor="#ddf1e3"];
+    ssd [label="NVMe namespace\n32 KiB 对齐 SSD block", fillcolor="#d3eddb"];
+    nvme_sync [
+      label="完成与耐久性\nco_await NVMe completion\nFUA 或 namespace FLUSH（按配置）\n完成后恢复 owner worker",
+      color="#397c51",
+      fillcolor="#e3f3e7"
+    ];
+
+    block_device -> spdk [label="异步 command"];
+    spdk -> ssd [label="DMA read / write"];
+    ssd -> spdk [label="completion", style=dashed, color="#d86c32", fontcolor="#b64e1e"];
+    nvme_sync -> spdk [style=dashed, color="#397c51", arrowhead=none];
+    { rank=same; block_device; spdk; ssd; nvme_sync; }
+  }
+
+  core -> pmem_meta [label="metadata / mapping"];
+  core -> pmem_data [label="小粒度或未对齐部分"];
+  core -> journal [label="mapping-changing write", color="#8a67c7", fontcolor="#7046b4"];
+  core -> block_device [label="完整对齐块 / SSD base read"];
+  pmem_meta -> dram_cache [label="冷路径重建 snapshot", style=dashed, color="#d86c32", fontcolor="#b64e1e", constraint=false];
+  block_device -> core [label="resume", style=dashed, color="#d86c32", fontcolor="#b64e1e", constraint=false];
+
+  // STRATA 读取先取 SSD base，再用 PMEM page 覆盖；写入只改覆盖页。
+  ssd -> pmem_data [
+    label="STRATA read：SSD base + PMEM overlay",
+    style=dotted,
+    color="#64748b",
+    fontcolor="#475569",
+    constraint=false
+  ];
+  nvme_sync -> pmem_persist [
+    label="数据先耐久，元数据后提交",
+    color="#b06d20",
+    fontcolor="#8d5419",
+    constraint=false
+  ];
+
+  // 强制把三个介质层画成自上而下的层次，而不是并排的数据路径。
+  pmem_persist -> block_device [style=invis, weight=100];
+
+  legend [
+    shape=plain,
+    label=<
+      <TABLE BORDER="0" CELLBORDER="1" CELLSPACING="0" CELLPADDING="5" COLOR="#9aa8b5">
+        <TR><TD COLSPAN="4"><B>图例</B></TD></TR>
+        <TR><TD><FONT COLOR="#157a7c">实线</FONT></TD><TD>请求 / 数据</TD><TD><FONT COLOR="#d86c32">虚线</FONT></TD><TD>完成 / 恢复</TD></TR>
+        <TR><TD><FONT COLOR="#8a67c7">紫色框</FONT></TD><TD>锁、lease 或原子同步</TD><TD>RCU 风格</TD><TD>不可变 shared_ptr 快照发布，不等同于内核 RCU/liburcu</TD></TR>
+      </TABLE>
+    >
+  ];
+  ssd -> legend [style=invis, weight=10];
+}

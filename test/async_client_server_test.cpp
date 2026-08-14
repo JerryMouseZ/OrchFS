@@ -114,7 +114,9 @@ std::atomic<bool> delayed_preferred_lane_direct_once{false};
 // Opt-in integration benchmark. It measures the coroutine Runtime, shared-memory
 // RPC, server dispatch, and blocking-adapter path against /tmp; it is not an
 // SPDK media benchmark and is intentionally excluded from ordinary CTest runs.
-constexpr std::size_t benchmark_block_size = 64U * 1024U;
+constexpr std::size_t benchmark_default_block_size = 64U * 1024U;
+constexpr std::size_t benchmark_min_block_size = 4U * 1024U;
+constexpr std::size_t benchmark_max_block_size = 1024U * 1024U;
 constexpr std::size_t benchmark_stream_count = 4;
 constexpr std::size_t benchmark_warmup_operations = 64;
 constexpr std::size_t benchmark_default_timed_operations = 4096;
@@ -970,6 +972,21 @@ std::size_t benchmark_spin_count() {
   return static_cast<std::size_t>(count);
 }
 
+std::size_t benchmark_block_size() {
+  const char* value = std::getenv("ORCHFS_LAYERED_BENCHMARK_BLOCK_SIZE");
+  if (value == nullptr || *value == '\0') {
+    return benchmark_default_block_size;
+  }
+  errno = 0;
+  char* end = nullptr;
+  const unsigned long long size = std::strtoull(value, &end, 10);
+  require(end != value && *end == '\0' && errno == 0 &&
+              size >= benchmark_min_block_size &&
+              size <= benchmark_max_block_size && (size & (size - 1)) == 0,
+          "invalid ORCHFS_LAYERED_BENCHMARK_BLOCK_SIZE");
+  return static_cast<std::size_t>(size);
+}
+
 std::size_t benchmark_timed_operations() {
   const char* value = std::getenv("ORCHFS_ASYNC_BENCHMARK_OPERATIONS");
   if (value == nullptr || *value == '\0') {
@@ -1135,10 +1152,10 @@ void print_benchmark_sample(std::string_view phase,
                             std::size_t run_index,
                             const std::vector<std::vector<
                                 std::chrono::nanoseconds>>& latencies) {
+  const std::size_t block_size = benchmark_block_size();
   const double seconds = sample.elapsed.count();
   const double mebibytes = static_cast<double>(sample.bytes) / (1024.0 * 1024.0);
-  const double operations =
-      static_cast<double>(sample.bytes) / benchmark_block_size;
+  const double operations = static_cast<double>(sample.bytes) / block_size;
   std::vector<std::chrono::nanoseconds> flattened;
   for (const auto& samples : latencies) {
     flattened.insert(flattened.end(), samples.begin(), samples.end());
@@ -1159,7 +1176,7 @@ void print_benchmark_sample(std::string_view phase,
       "operations_per_stream=%zu bytes=%llu seconds=%.6f MiB_per_s=%.2f "
       "IOPS=%.2f p99_us=%.2f latency_samples=%zu\n",
       run_index,
-      static_cast<int>(phase.size()), phase.data(), benchmark_block_size,
+      static_cast<int>(phase.size()), phase.data(), block_size,
       benchmark_stream_count, coroutine_count, coroutine_count,
       operations_per_stream,
       static_cast<unsigned long long>(sample.bytes), seconds,
@@ -2359,6 +2376,8 @@ int run_benchmark_client(const std::string& endpoint, std::size_t run_index) {
     require(::access(endpoint.c_str(), F_OK) == 0,
             "benchmark client timed out waiting for server");
 
+    const std::size_t block_size = benchmark_block_size();
+
     orchfs::async::RuntimeOptions runtime_options;
     runtime_options.worker_count = benchmark_stream_count;
     runtime_options.cpu_set =
@@ -2372,7 +2391,7 @@ int run_benchmark_client(const std::string& endpoint, std::size_t run_index) {
     client_options.endpoint = endpoint;
     client_options.ring_capacity = 64;
     client_options.data_slot_size =
-        benchmark_block_size + sizeof(orchfs::async::RpcRequest);
+        block_size + sizeof(orchfs::async::RpcRequest);
     auto client = run(
         *runtime, orchfs::async::Client::connect(*runtime, client_options));
 
@@ -2389,7 +2408,7 @@ int run_benchmark_client(const std::string& endpoint, std::size_t run_index) {
           *runtime,
           client.open(paths.back(), O_CREAT | O_RDWR | O_TRUNC, 0644)));
       buffers.emplace_back(
-          benchmark_block_size,
+          block_size,
           static_cast<std::byte>(static_cast<unsigned char>(stream + 1)));
     }
 
@@ -2400,7 +2419,7 @@ int run_benchmark_client(const std::string& endpoint, std::size_t run_index) {
         });
     require(warmup_write.bytes == benchmark_stream_count *
                                       benchmark_warmup_operations *
-                                      benchmark_block_size,
+                                      block_size,
             "benchmark write warmup was incomplete");
     const auto warmup_read = run_benchmark_phase(
         *runtime, benchmark_stream_count, [&](std::size_t stream) {
@@ -2411,10 +2430,10 @@ int run_benchmark_client(const std::string& endpoint, std::size_t run_index) {
             "benchmark read warmup was incomplete");
 
     const std::uint64_t timed_offset =
-        benchmark_warmup_operations * benchmark_block_size;
+        benchmark_warmup_operations * block_size;
     const std::size_t timed_operations = benchmark_timed_operations();
     const std::uint64_t timed_end =
-        timed_offset + timed_operations * benchmark_block_size;
+        timed_offset + timed_operations * block_size;
     // The legacy OrchFS core does not create sparse holes with pwrite: an
     // offset beyond the current end returns a short write. Preallocate outside
     // the sample so strided coroutine lanes measure steady-state data writes
@@ -2437,9 +2456,9 @@ int run_benchmark_client(const std::string& endpoint, std::size_t run_index) {
     const std::size_t operations_per_coroutine =
         benchmark_stream_count * timed_operations / coroutine_count;
     const std::uint64_t coroutine_stride =
-        coroutines_per_stream * benchmark_block_size;
+        coroutines_per_stream * block_size;
     std::vector<std::vector<std::byte>> read_buffers(
-        coroutine_count, std::vector<std::byte>(benchmark_block_size));
+        coroutine_count, std::vector<std::byte>(block_size));
     std::vector<std::vector<std::chrono::nanoseconds>> write_latencies(
         coroutine_count);
     std::vector<std::vector<std::chrono::nanoseconds>> read_latencies(
@@ -2459,8 +2478,7 @@ int run_benchmark_client(const std::string& endpoint, std::size_t run_index) {
           const std::size_t lane = coroutine / benchmark_stream_count;
           return benchmark_write_stream(files[stream], buffers[stream],
                                         operations_per_coroutine,
-                                        timed_offset +
-                                            lane * benchmark_block_size,
+                                        timed_offset + lane * block_size,
                                         coroutine_stride, false);
         });
     (void)run_benchmark_phase(
@@ -2476,8 +2494,7 @@ int run_benchmark_client(const std::string& endpoint, std::size_t run_index) {
             const std::size_t lane = coroutine / benchmark_stream_count;
             return benchmark_write_stream(files[stream], buffers[stream],
                                           operations_per_coroutine,
-                                          timed_offset +
-                                              lane * benchmark_block_size,
+                                          timed_offset + lane * block_size,
                                           coroutine_stride, false,
                                           &write_latencies[coroutine]);
           });
@@ -2497,14 +2514,13 @@ int run_benchmark_client(const std::string& endpoint, std::size_t run_index) {
             const std::size_t lane = coroutine / benchmark_stream_count;
             return benchmark_read_stream(
                 files[stream], read_buffers[coroutine],
-                operations_per_coroutine,
-                timed_offset + lane * benchmark_block_size,
+                operations_per_coroutine, timed_offset + lane * block_size,
                 coroutine_stride, &read_latencies[coroutine]);
           });
     }
 
     const std::uint64_t expected_bytes =
-        benchmark_stream_count * timed_operations * benchmark_block_size;
+        benchmark_stream_count * timed_operations * block_size;
     if (measure_write) {
       require(write_sample.bytes == expected_bytes,
               "benchmark write phase was incomplete");
@@ -3594,7 +3610,7 @@ int main(int argc, char* argv[]) {
     server_options.ring_capacity = 64;
     server_options.data_slot_size =
         run_benchmark
-            ? benchmark_block_size + sizeof(orchfs::async::RpcRequest)
+            ? benchmark_block_size() + sizeof(orchfs::async::RpcRequest)
             : 4096;
     server_options.filesystem = std::make_shared<HostAsyncFilesystem>();
     auto started = orchfs::async::Server::start(*runtime, server_options);
